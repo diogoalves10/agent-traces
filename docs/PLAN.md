@@ -8,7 +8,7 @@ A local web page, in the style of the Google Cloud Agent Engine trace view, that
 
 ## How it is executed
 
-- **Workers:** each task is done by a headless **OpenCode** worker (`opencode run --model gateway/muse-ember --agent build --format json --auto`) through the `model-proxy` proxy. Its permissions come from `OPENCODE_CONFIG_CONTENT`: bash limited to npm/node/read-only git/file listing, no network, nothing outside the work folder, no skills. The worker sessions show up in agent-traces itself (session title `worker <ID>`).
+- **Workers:** each task is done by a headless **OpenCode** worker (`opencode run` with a free model through a local OpenAI-compatible proxy). Its permissions are limited: bash restricted to npm/node/read-only git/file listing, no network, nothing outside the work folder, no skills. The worker sessions show up in agent-traces itself (session title `worker <ID>`).
 - **Harness:** `harness/run-task.ps1 -Task <ID>` (add `-Worktree` to run tasks in parallel). It runs the worker, then the gates (`typecheck`, `build`, `test`) outside the worker, and stores the JSON events and the log in `harness/runs/`.
 - **Orchestrator:** the main session. It does not write task code. It picks the next task, reviews the diff and the report, and accepts (local commit) or sends it back with `-Feedback`.
 - **Worker rules:** `AGENTS.md`.
@@ -69,16 +69,16 @@ Times are epoch milliseconds from OpenCode. A span without an end (still running
 
 ### T07 Live mode, e2e and start script
 - The UI subscribes to `/api/live`: the session list and the open trace update in place, keeping expanded rows, selection and scroll. A "Em direto" badge while connected; reconnect with backoff.
-- `test/e2e/live-smoke.mjs`: in a temp folder, start agent-traces with `--dir`, start a separate `opencode serve`, send a prompt with `gateway/muse-ember` that runs `bash echo ola`, and check that `/api/sessions/:id/trace` shows a running and then a completed tool span. Not part of `npm test`.
+- `test/e2e/live-smoke.mjs`: in a temp folder, start agent-traces with `--dir`, start a separate `opencode serve`, send a prompt with the model from `AGENT_TRACES_E2E_MODEL` (`provider/model`) that runs `bash echo ola`, and check that `/api/sessions/:id/trace` shows a running and then a completed tool span. Not part of `npm test`.
 - `scripts/start.ps1`: runs `npm run build`, starts the server hidden (survives the shell) and opens `http://127.0.0.1:4310`. Follow the PowerShell rules (no `Stop` around native calls with redirected stderr).
 - `README.md` in pt-PT: what it is, how to start, what each part of the screen means, limits (polling delay of a few seconds).
 - **Accepted when:** gates pass; the e2e script exits 0 against the real server (run by the orchestrator).
 
 ## Phase 2: what the proxy did on each LLM call
 
-### T08 Gateway call log (repo `model-proxy`, done by the orchestrator)
-- In `opencode_session.py`, log one JSON line per LLM call to `logs/calls.jsonl`: start/end time, session id used (`x-opencode-session`), requested alias, routed group (`@offpeak`), real deployment model, fallback used, status, latency, tokens, error class and short message. Rotate at 10 MB.
-- First check which session header OpenCode sends to the gateway provider; if none, record it and rely on T09's time matching.
+### T08 Proxy call log (done by the orchestrator, outside this repo)
+- In the local proxy, log one JSON line per LLM call to a calls log: start/end time, session id when present, requested alias, routed group, real deployment model, fallback used, status, latency, tokens, error class and short message. Rotate at 10 MB.
+- First check which session header OpenCode sends to the proxy provider; if none, record it and rely on T09's time matching.
 
 ### T09 Join proxy calls to steps
 - `src/core/join.ts`: attach each `calls.jsonl` entry to a Step span: by session id when present, else by time overlap and model. Step attributes gain `realModel`, `fallback`, `routing`, `latency`, `upstreamError`.
@@ -100,3 +100,21 @@ Times are epoch milliseconds from OpenCode. A span without an end (still running
 | T09 | T06, T08 | — |
 
 After T07: the VS Code extension adds an **Agentes** button that opens this page in a Simple Browser tab with `?dir=&session=` (opencode-vscode `docs/PLAN.md`, T44). Keep that URL contract stable.
+
+## Publishing
+
+### P01 Privacy audit before publishing (read-only)
+- Audit **only this repo** (tracked files: `git ls-files`) for anything personal or machine-specific before it goes public on GitHub: absolute paths (`C:\Users\...`), user names, e-mails, session ids, project names, real prompts or outputs in `test/fixtures/`, tokens or keys, internal hostnames/ports that only make sense on this machine.
+- Do **not** change any file except the report. For each finding give file:line, what it is, and a concrete fix (e.g. "replace with `C:\\work\\demo`", "regenerate fixture from a throwaway project", "keep: needed").
+- Also check that `harness/runs/` and other local outputs are git-ignored, and that the README does not describe private setup that a stranger could not reproduce.
+- **Accepted when:** `harness/runs/P01.md` lists every finding grouped by severity (must fix / should fix / fine), with a short plan for anonymizing `test/fixtures/` without losing what the tests rely on.
+
+### P02 Prepare the public version (fixtures, e2e config, changelog, rewrite map)
+Uses the findings in `harness/runs/P01.md` (copy it from the P01 worktree if missing: the orchestrator places it at `harness/runs/P01.md`).
+- **Fixtures:** replace every real id 1:1 with a fake id of the same shape and length class (`ses_demo…`, `msg_demo…`, `prt_demo…`, `call_demo…`), consistently across all fixture files and every test that hardcodes them; rename `test/fixtures/child-ses_<real>.json` to `test/fixtures/child-ses_<fake>.json`; replace temp/user paths with `C:\work\demo` (and `work/demo` for slash paths). Fix the U+FFFD mojibake in `messages.json` if it is in text a test does not assert. Tests must keep passing with the same assertions.
+- **Tests:** `test/unit/opencode.test.ts` APPDATA paths use `C:\Users\example\...`.
+- **e2e:** `test/e2e/live-smoke.mjs` reads the model from `AGENT_TRACES_E2E_MODEL` (format `provider/model`, required; clear pt-PT error if missing). No provider names hardcoded.
+- **PLAN.md:** keep it (it documents how the project was built), but make the worker setup generic: say workers ran headless `opencode run` with a free model through a local OpenAI-compatible proxy; drop the private repo name, alias names and header names.
+- **CHANGELOG.md** (English, Keep a Changelog format): one `0.1.0` entry grouped Added/Changed/Fixed, one bullet per task T01–T07 plus the e2e fixes, written from `docs/PLAN.md`, `git log` and the task reports. No personal data.
+- **Rewrite map for history:** write `harness/runs/P02-replace.txt` in `git filter-repo --replace-text` format (`literal:OLD==>NEW`, `regex:...==>...`), covering every real id, the user name in paths, the private repo names and absolute paths that appear in **any** commit (`git log -p --all`), with the same fake values used above so old commits stay consistent. Also list in the report the paths to drop from history (`harness/`) and any other file that should never be public.
+- Do not commit. **Accepted when:** gates pass; `git grep -n -i "<username>"` over tracked files returns nothing except inside `harness/`; the report lists what was changed and what the history rewrite must still do.

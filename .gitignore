@@ -1,4 +1,7 @@
 node_modules/
+.env
+.env.*
+.gateway-key
 public/app.js
 public/app.js.map
 harness/.tmp/

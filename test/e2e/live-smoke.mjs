@@ -1,12 +1,15 @@
 // Live smoke test (task T07) — NOT part of `npm test`.
 //
 // Starts agent-traces against a fresh temp project and a separate
-// `opencode serve` on its own port, sends a prompt (`gateway/muse-ember`)
-// that runs `bash echo ola`, and asserts that
+// `opencode serve` on its own port, sends a prompt with the model from
+// AGENT_TRACES_E2E_MODEL (format `provider/model`) that runs
+// `bash echo ola`, and asserts that
 // `/api/sessions/:id/trace` first shows a running tool span and then a
 // completed one.
 //
-// Run it (orchestrator):  node test/e2e/live-smoke.mjs
+// Run it (orchestrator):
+//   $env:AGENT_TRACES_E2E_MODEL = "provider/model"
+//   node test/e2e/live-smoke.mjs
 // Ports: OPENCODE_E2E_PORT (default 4197) for the separate opencode,
 //         OPENCODE_AGENT_TRACES_PORT (default OPENCODE_E2E_PORT+1) for
 //         agent-traces. Windows: `taskkill /T /F` stops the tree.
@@ -33,6 +36,16 @@ if (!Number.isInteger(tracesPort) || tracesPort < 1 || tracesPort > 65535) {
 }
 const tracesBase = `http://127.0.0.1:${tracesPort}`
 const opencodeBase = `http://127.0.0.1:${opencodePort}`
+
+const e2eModel = process.env.AGENT_TRACES_E2E_MODEL?.trim() ?? ""
+const e2eModelSlash = e2eModel.indexOf("/")
+if (!e2eModel || e2eModelSlash <= 0 || e2eModelSlash === e2eModel.length - 1) {
+  throw new Error(
+    "Defina AGENT_TRACES_E2E_MODEL no formato provider/model (obrigatório).",
+  )
+}
+const e2eProviderID = e2eModel.slice(0, e2eModelSlash)
+const e2eModelID = e2eModel.slice(e2eModelSlash + 1)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -178,8 +191,8 @@ async function main() {
     await waitForHealth(`${tracesBase}/api/projects`, 60_000, "agent-traces")
 
     // 3) Create a session through the separate opencode, then post a
-    //    prompt that must run `bash echo ola` with muse-ember. The
-    //    POST is fire-and-forget: the trace is polled while it runs.
+    //    prompt that must run `bash echo ola` with AGENT_TRACES_E2E_MODEL.
+    //    The POST is fire-and-forget: the trace is polled while it runs.
     const dirQuery = `?directory=${encodeURIComponent(workdir)}`
     const createRes = await fetch(`${opencodeBase}/session${dirQuery}`, {
       method: "POST",
@@ -203,7 +216,7 @@ async function main() {
         method: "POST",
         headers: { authorization: auth, "content-type": "application/json" },
         body: JSON.stringify({
-          model: { providerID: "demo", modelID: "demo-model" },
+          model: { providerID: e2eProviderID, modelID: e2eModelID },
           parts: [
             {
               type: "text",

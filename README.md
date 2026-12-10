@@ -43,5 +43,6 @@ A página subscreve `GET /api/live` (Server-Sent Events). O servidor pergunta ao
 npm run typecheck   # tsc --noEmit (strict)
 npm run build       # esbuild: web/app.ts -> public/app.js
 npm test            # testes unitários (node:test)
-node test/e2e/live-smoke.mjs   # smoke contra servidor real (não corre no npm test)
+# smoke contra servidor real (não corre no npm test); requer o modelo no formato provider/model:
+#   $env:AGENT_TRACES_E2E_MODEL = "provider/model"; node test/e2e/live-smoke.mjs
 ```
