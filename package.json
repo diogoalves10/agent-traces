@@ -2,7 +2,7 @@
   "name": "agent-traces",
   "version": "0.1.0",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "description": "Página web local para ver o que os agentes do OpenCode estão a fazer: sessões, spans, tempos, tokens e custo.",
   "type": "module",
   "engines": {
