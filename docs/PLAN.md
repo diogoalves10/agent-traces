@@ -56,6 +56,7 @@ Times are epoch milliseconds from OpenCode. A span without an end (still running
 
 ### T05 UI shell and session list
 - `web/app.ts` + `public/app.css`: layout with a top bar (project picker, live indicator), a left session list, a main trace area and a right details panel; responsive down to 900 px (details panel moves under the trace).
+- The API (T03) also returns child sessions (subagents) with `parentID`: list only root sessions, with the number of subagents and a running marker if any child is running.
 - Session list: title, agent, model, status dot (running = animated), relative time ("há 3 min"), duration, tokens, cost; filter by text and by status; click selects and updates the URL (`?dir=&session=`), so a reload keeps the selection.
 - Light and dark themes via `prefers-color-scheme`. All text pt-PT. No `innerHTML` with data.
 - **Accepted when:** the pure parts of the UI (formatting of durations, tokens, cost, relative times, filtering) live in `src/core/format.ts` with tests; the page builds. Gates pass.
@@ -97,3 +98,5 @@ Times are epoch milliseconds from OpenCode. A span without an end (still running
 | T07 | T04, T06 | — |
 | T08 | — | any |
 | T09 | T06, T08 | — |
+
+After T07: the VS Code extension adds an **Agentes** button that opens this page in a Simple Browser tab with `?dir=&session=` (opencode-vscode `docs/PLAN.md`, T44). Keep that URL contract stable.
