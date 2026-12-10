@@ -81,6 +81,16 @@ function stopTree(child) {
 function cleanup() {
   for (const child of processes) stopTree(child)
 }
+
+async function cleanupAndWait() {
+  cleanup()
+  // taskkill is asynchronous. On Windows a still-running opencode keeps
+  // files in the temp dir locked, and rmSync then fails with EPERM.
+  const deadline = Date.now() + 15_000
+  while (processes.some((child) => child.exitCode === null) && Date.now() < deadline) {
+    await sleep(200)
+  }
+}
 process.on("exit", cleanup)
 process.on("SIGINT", () => {
   cleanup()
@@ -91,12 +101,15 @@ process.on("SIGTERM", () => {
   process.exit(143)
 })
 
-async function waitForHealth(url, timeoutMs, label) {
+async function waitForHealth(url, timeoutMs, label, headers = {}) {
   const deadline = Date.now() + timeoutMs
   let lastError = ""
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(3000) })
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(3000),
+        headers, // opencode serve answers 401 without its Basic auth
+      })
       if (res.ok) return
       lastError = `HTTP ${res.status}`
     } catch (error) {
@@ -144,7 +157,9 @@ async function main() {
         stdio: "ignore",
       }),
     )
-    await waitForHealth(`${opencodeBase}/global/health`, 30_000, "opencode")
+    await waitForHealth(`${opencodeBase}/global/health`, 30_000, "opencode", {
+      authorization: auth,
+    })
 
     // 2) agent-traces with --dir pointing at the same project.
     const traces = track(
@@ -254,8 +269,8 @@ async function main() {
     }
     console.log("[e2e] OK: /api/sessions/:id/trace mostrou a tool concluída.")
   } finally {
-    cleanup()
-    rmSync(workdir, { recursive: true, force: true })
+    await cleanupAndWait()
+    rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
   }
 }
 
