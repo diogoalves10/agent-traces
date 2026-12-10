@@ -1,0 +1,22 @@
+{
+  "name": "agent-traces",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "Página web local para ver o que os agentes do OpenCode estão a fazer: sessões, spans, tempos, tokens e custo.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "test": "node --test test/unit/*.test.ts",
+    "start": "npm run build && node src/server/main.ts"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,7 @@
+node_modules/
+public/app.js
+public/app.js.map
+harness/.tmp/
+harness/runs/*.json
+harness/runs/*.log
+.work/
