@@ -1,0 +1,601 @@
+// Local HTTP server and JSON API for agent-traces (task T03).
+//
+// Binds only to 127.0.0.1, rejects requests whose Host header is not
+// 127.0.0.1:<port> / localhost:<port> (DNS rebinding protection), serves
+// the static UI from public/, and proxies session data from OpenCode
+// through the injected client and trace loader. UI-facing error messages
+// are pt-PT JSON { "error": "<message>" }; the OpenCode password is never
+// logged or sent to the browser.
+
+import { createServer } from "node:http"
+import type { IncomingMessage, Server, ServerResponse } from "node:http"
+import { readFile } from "node:fs/promises"
+import { extname, join, resolve, sep } from "node:path"
+import { loadTrace, OpencodeHttpError } from "./opencode.ts"
+import type { OpencodeClient } from "./opencode.ts"
+import { buildTrace, summarize } from "../core/trace.ts"
+import type { OpenCodeMessage, SessionInfo, Span } from "../core/trace.ts"
+
+export const DEFAULT_PORT = 4310
+export const DEFAULT_OPENCODE_PORT = 4311
+
+/** Port of the OpenCode server this process spawns (fixed, per AGENTS.md). */
+export const OPENCODE_PORT = 4311
+
+const JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+const CACHE_CONTROL = "no-cache"
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".txt": "text/plain; charset=utf-8",
+}
+
+/** The slice of the OpenCode client this server needs. */
+export interface HttpOpencodeClient {
+  listProjects(dir?: string): Promise<unknown>
+  listSessions(dir: string): Promise<unknown[]>
+  getSession(dir: string, id: string): Promise<unknown>
+  getMessages(dir: string, id: string): Promise<unknown[]>
+  getStatus(dir: string): Promise<unknown>
+}
+
+/**
+ * Loads a built trace for one session. Injectable so unit tests can fake
+ * OpenCode. The default wraps `loadTrace(client, dir, id, now, buildTrace)`
+ * from `opencode.ts`/`trace.ts`.
+ */
+export type LoadTraceFn = (dir: string, sessionID: string, now: number) => Promise<Span>
+
+export interface TraceServerOptions {
+  /** Directory used when a request has no `?dir=` (default: server's cwd). */
+  defaultDir: string
+  /** Public directory for static files. Required. */
+  publicDir: string
+  /** OpenCode client (faked in tests). */
+  client: HttpOpencodeClient
+  /** Trace loader. Defaults to `loadTrace(client, …, buildTrace)`. */
+  loadTraceFn?: LoadTraceFn
+  /** When given, the Host check requires this exact port. */
+  listenPort?: number
+  /** Clock, injectable for tests. Defaults to `Date.now`. */
+  now?: () => number
+}
+
+export interface TraceServer {
+  /** The underlying node:http server (listening or not). */
+  readonly server: Server
+  /** Bound port (valid after `listen()` resolves). */
+  readonly port: number
+  /** Start listening on 127.0.0.1:`port` (default 4310). Resolves when ready. */
+  listen(port?: number): Promise<number>
+  /** Stop listening and close. Resolves when closed. */
+  close(): Promise<void>
+}
+
+// --- pt-PT error messages (UI-facing) ---
+
+function msgNotFound(what: string): string {
+  return `Não foi encontrado: ${what}`
+}
+
+const MSG_FORBIDDEN_HOST = "Acesso recusado: cabeçalho Host inválido."
+const MSG_BAD_REQUEST = "Pedido inválido."
+const MSG_NOT_FOUND = "Não foi encontrado."
+const MSG_METHOD_NOT_ALLOWED = "Método não permitido."
+const MSG_UPSTREAM = "Não foi possível contactar o OpenCode."
+const MSG_INTERNAL = "Erro interno do servidor."
+
+// --- small helpers for untrusted JSON values ---
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function num(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * Validate the Host header (DNS rebinding protection, AGENTS.md rule 5).
+ * Only `127.0.0.1:<port>` and `localhost:<port>` are accepted. When the
+ * server is listening, the port must match the bound port; before that,
+ * the port just has to be a valid TCP port number. A missing Host header
+ * is rejected.
+ */
+export function isAllowedHost(host: string | undefined, expectedPort?: number): boolean {
+  if (host === undefined || host.length === 0) return false
+  const colon = host.lastIndexOf(":")
+  if (colon <= 0) return false
+  const name = host.slice(0, colon).toLowerCase()
+  if (name !== "127.0.0.1" && name !== "localhost") return false
+  const portText = host.slice(colon + 1)
+  if (!/^\d+$/.test(portText)) return false
+  const port = Number(portText)
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return false
+  if (expectedPort !== undefined) return port === expectedPort
+  return true
+}
+
+/**
+ * Resolve a raw (still percent-encoded) URL pathname against the public
+ * directory. Returns the absolute file path, or `null` when the request
+ * is malformed or tries to escape the public directory (traversal,
+ * encoded `..`, absolute paths, backslashes on any platform). `"/"` and
+ * `""` map to `index.html`.
+ */
+export function resolveStaticPath(publicDir: string, rawPathname: string): string | null {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawPathname)
+  } catch {
+    return null
+  }
+  if (decoded.length === 0 || decoded === "/") decoded = "/index.html"
+  // Reject anything that could escape on Windows or POSIX, before joining.
+  if (decoded.includes("\\") || decoded.includes("\0")) return null
+  const segments = decoded.split("/").filter((s) => s.length > 0)
+  for (const segment of segments) {
+    if (segment === "." || segment === "..") return null
+  }
+  const root = resolve(publicDir)
+  const target = resolve(join(root, ...segments))
+  if (target !== root && !target.startsWith(root + sep)) return null
+  return target
+}
+
+function isInsidePublicDir(publicDir: string, target: string): boolean {
+  const root = resolve(publicDir)
+  const resolved = resolve(target)
+  return resolved === root || resolved.startsWith(root + sep)
+}
+
+function contentTypeFor(filePath: string): string {
+  return MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream"
+}
+
+// --- session list shaping ---
+
+interface SessionListItem {
+  id: string
+  title?: string
+  agent?: string
+  model?: string
+  status: "running" | "idle"
+  created?: number
+  updated?: number
+  // Cheap totals from the session's own counters; undefined when OpenCode
+  // did not report them. `duration` is updated - created, when known.
+  summary?: ReturnType<typeof summarize>
+  duration?: number
+  tokens?: unknown
+  cost?: number
+  parentID?: string
+  directory?: string
+  projectID?: string
+  [key: string]: unknown
+}
+
+interface SessionStatusMap {
+  [sessionID: string]: unknown
+}
+
+/**
+ * Normalise `GET /session/status` output into an id -> status record.
+ * Tolerates a couple of plausible shapes: an object map (the documented
+ * one), a bare array of session ids, or an array of `{id, status}`-like
+ * objects. Anything else yields an empty map (everything reads idle).
+ */
+function normalizeStatusMap(raw: unknown): SessionStatusMap {
+  if (Array.isArray(raw)) {
+    const map: SessionStatusMap = {}
+    for (const entry of raw) {
+      if (typeof entry === "string") map[entry] = "running"
+      else if (isRecord(entry) && typeof entry.id === "string") map[entry.id] = entry
+    }
+    return map
+  }
+  if (isRecord(raw)) return raw as SessionStatusMap
+  return {}
+}
+
+function statusOf(statusMap: SessionStatusMap, id: string): "running" | "idle" {
+  const entry = statusMap[id]
+  if (entry === undefined) return "idle"
+  if (typeof entry === "string") return entry.toLowerCase() === "idle" ? "idle" : "running"
+  if (isRecord(entry)) {
+    const type = str(entry.type) ?? str(entry.status)
+    if (type !== undefined) return type.toLowerCase() === "idle" ? "idle" : "running"
+  }
+  // An entry exists in the map but has no readable status: treat the
+  // presence of the entry itself as "busy" (OpenCode only lists sessions
+  // with a live status).
+  return "running"
+}
+
+/**
+ * Shape one session record for `GET /api/sessions`.
+ *
+ * - `title`/`agent` come from the session itself (then `model` below).
+ * - `model` is the `modelID` of the last assistant message when messages
+ *   are given, falling back to the session's own model. Callers pass
+ *   messages only when cheap data is already at hand; this server layers
+ *   `GET /api/sessions` stays free of per-session message fetches, so in
+ *   practice the session model is used. The parameter keeps the helper
+ *   testable and ready for a future cheap path.
+ * - `status` is `running` when the status map marks the session busy
+ *   (or unreadable), else `idle`.
+ * - `summary` exposes the session's own counters (tokens/cost) in the
+ *   same shape as `summarize()`, without fetching messages.
+ * - Child sessions (`parentID` set) are still returned (the UI filters
+ *   them out); `children` data is never fetched in the list call.
+ */
+export function toSessionListItem(
+  rawSession: unknown,
+  statusMap: SessionStatusMap = {},
+  messages?: unknown[],
+): SessionListItem | null {
+  if (!isRecord(rawSession)) return null
+  const id = str(rawSession.id)
+  if (id === undefined) return null
+
+  let model: string | undefined
+  if (Array.isArray(messages)) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i]
+      if (!isRecord(message)) continue
+      const info = message.info
+      if (!isRecord(info) || info.role !== "assistant") continue
+      model = str(info.modelID) ?? str(isRecord(info.model) ? info.model.modelID : undefined)
+      if (model !== undefined) break
+    }
+  }
+  if (model === undefined) {
+    model =
+      str(isRecord(rawSession.model) ? rawSession.model.id : undefined) ??
+      str(rawSession.modelID)
+  }
+
+  const created = num(isRecord(rawSession.time) ? rawSession.time.created : undefined)
+  const updated = num(isRecord(rawSession.time) ? rawSession.time.updated : undefined)
+
+  const item: SessionListItem = {
+    id,
+    status: statusOf(statusMap, id),
+  }
+  const title = str(rawSession.title)
+  if (title !== undefined) item.title = title
+  const agent = str(rawSession.agent)
+  if (agent !== undefined) item.agent = agent
+  if (model !== undefined) item.model = model
+  if (created !== undefined) item.created = created
+  if (updated !== undefined) item.updated = updated
+  if (created !== undefined && updated !== undefined) {
+    item.duration = Math.max(0, updated - created)
+  }
+  const parentID = str(rawSession.parentID)
+  if (parentID !== undefined) item.parentID = parentID
+  const directory = str(rawSession.directory)
+  if (directory !== undefined) item.directory = directory
+  const projectID = str(rawSession.projectID)
+  if (projectID !== undefined) item.projectID = projectID
+
+  // Cheap totals from the session's own counters (no message fetch).
+  const tokens = isRecord(rawSession.tokens) ? rawSession.tokens : undefined
+  const cost = num(rawSession.cost)
+  if (cost !== undefined) item.cost = cost
+  if (tokens !== undefined) item.tokens = tokens
+  if (tokens !== undefined || cost !== undefined) {
+    item.summary = {
+      duration: item.duration ?? 0,
+      tokens: {
+        total: num(tokens?.total) ?? 0,
+        input: num(tokens?.input) ?? 0,
+        output: num(tokens?.output) ?? 0,
+        reasoning: num(tokens?.reasoning) ?? 0,
+        cacheRead: num(isRecord(tokens?.cache) ? tokens.cache.read : undefined) ?? 0,
+        cacheWrite: num(isRecord(tokens?.cache) ? tokens.cache.write : undefined) ?? 0,
+      },
+      cost: cost ?? 0,
+      toolCalls: 0,
+      errors: 0,
+      warnings: 0,
+    }
+  } else if (Array.isArray(messages)) {
+    // No session counters, but messages are already in hand: build a
+    // trace just for its totals. This path is not used by the list
+    // endpoint (which avoids per-session fetches); it keeps the helper
+    // complete for callers that already hold the messages.
+    try {
+      const trace = buildTrace(
+        rawSession as unknown as SessionInfo,
+        messages as OpenCodeMessage[],
+        {},
+        Date.now(),
+      )
+      item.summary = summarize(trace)
+    } catch {
+      // Shaping must never fail the whole list.
+    }
+  }
+
+  return item
+}
+
+// --- HTTP plumbing ---
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body)
+  res.writeHead(status, {
+    "content-type": JSON_CONTENT_TYPE,
+    "content-length": Buffer.byteLength(text),
+    "cache-control": CACHE_CONTROL,
+  })
+  res.end(text)
+}
+
+function sendError(res: ServerResponse, status: number, message: string): void {
+  sendJson(res, status, { error: message })
+}
+
+function sendFile(res: ServerResponse, filePath: string, body: Buffer): void {
+  res.writeHead(200, {
+    "content-type": contentTypeFor(filePath),
+    "content-length": body.length,
+    "cache-control": CACHE_CONTROL,
+  })
+  res.end(body)
+}
+
+function upstreamStatus(error: unknown): number {
+  if (error instanceof OpencodeHttpError && error.status >= 400 && error.status < 600) {
+    return error.status
+  }
+  return 502
+}
+
+function upstreamErrorMessage(error: unknown): string {
+  // Never echo the OpenCode error verbatim (it may contain paths or the
+  // scrubbed password marker based on upstream data); keep it pt-PT and
+  // generic. A 404 from OpenCode means the session does not exist.
+  if (error instanceof OpencodeHttpError && error.status === 404) {
+    return MSG_NOT_FOUND
+  }
+  return MSG_UPSTREAM
+}
+
+export function createTraceServer(options: TraceServerOptions): TraceServer {
+  const { defaultDir, publicDir, client } = options
+  const nowFn: () => number = options.now ?? (() => Date.now())
+  const loadTraceFn: LoadTraceFn =
+    options.loadTraceFn ??
+    ((dir, sessionID, now) =>
+      loadTrace(
+        client,
+        dir,
+        sessionID,
+        now,
+        (session, messages, children, at) =>
+          buildTrace(
+            session as SessionInfo,
+            messages as OpenCodeMessage[],
+            children as Record<string, OpenCodeMessage[]>,
+            at,
+          ),
+      ))
+
+  let boundPort: number | undefined = options.listenPort
+
+  function dirFrom(url: URL): string {
+    const dir = url.searchParams.get("dir")
+    return dir !== null && dir.length > 0 ? dir : defaultDir
+  }
+
+  async function handleProjects(res: ServerResponse, url: URL): Promise<void> {
+    const dir = url.searchParams.get("dir")
+    try {
+      const projects = await client.listProjects(dir !== null && dir.length > 0 ? dir : undefined)
+      sendJson(res, 200, projects)
+    } catch (error) {
+      sendError(res, upstreamStatus(error), upstreamErrorMessage(error))
+    }
+  }
+
+  async function handleSessions(res: ServerResponse, url: URL): Promise<void> {
+    const dir = dirFrom(url)
+    let sessions: unknown[]
+    try {
+      sessions = await client.listSessions(dir)
+    } catch (error) {
+      sendError(res, upstreamStatus(error), upstreamErrorMessage(error))
+      return
+    }
+    // Status is best-effort: a failure here must not fail the list.
+    let statusMap: SessionStatusMap = {}
+    try {
+      statusMap = normalizeStatusMap(await client.getStatus(dir))
+    } catch {
+      statusMap = {}
+    }
+    const items = sessions
+      .map((session) => toSessionListItem(session, statusMap))
+      .filter((item): item is SessionListItem => item !== null)
+    sendJson(res, 200, items)
+  }
+
+  async function handleTrace(res: ServerResponse, url: URL, sessionID: string): Promise<void> {
+    if (sessionID.length === 0) {
+      sendError(res, 404, MSG_NOT_FOUND)
+      return
+    }
+    const dir = dirFrom(url)
+    try {
+      const trace = await loadTraceFn(dir, sessionID, nowFn())
+      sendJson(res, 200, trace)
+    } catch (error) {
+      sendError(res, upstreamStatus(error), upstreamErrorMessage(error))
+    }
+  }
+
+  async function handleStatic(res: ServerResponse, rawPathname: string): Promise<void> {
+    const filePath = resolveStaticPath(publicDir, rawPathname)
+    if (filePath === null || !isInsidePublicDir(publicDir, filePath)) {
+      sendError(res, 403, MSG_BAD_REQUEST)
+      return
+    }
+    let body: Buffer
+    try {
+      body = await readFile(filePath)
+    } catch {
+      sendError(res, 404, MSG_NOT_FOUND)
+      return
+    }
+    sendFile(res, filePath, body)
+  }
+
+  const server = createServer((req, res) => {
+    void (async (): Promise<void> => {
+      try {
+        // Host check first (AGENTS.md rule 5): DNS rebinding protection.
+        const host = req.headers.host
+        if (!isAllowedHost(host, boundPort)) {
+          sendError(res, 403, MSG_FORBIDDEN_HOST)
+          return
+        }
+
+        const method = req.method ?? "GET"
+        if (method !== "GET" && method !== "HEAD") {
+          res.setHeader("allow", "GET, HEAD")
+          sendError(res, 405, MSG_METHOD_NOT_ALLOWED)
+          return
+        }
+
+        let url: URL
+        try {
+          url = new URL(req.url ?? "/", "http://127.0.0.1")
+        } catch {
+          sendError(res, 400, MSG_BAD_REQUEST)
+          return
+        }
+
+        const pathname = url.pathname
+
+        if (pathname === "/api/projects") {
+          await handleProjects(res, url)
+          return
+        }
+        if (pathname === "/api/sessions") {
+          await handleSessions(res, url)
+          return
+        }
+        const traceMatch = /^\/api\/sessions\/([^/]+)\/trace$/.exec(pathname)
+        if (traceMatch !== null) {
+          let sessionID: string
+          try {
+            sessionID = decodeURIComponent(traceMatch[1])
+          } catch {
+            sendError(res, 400, MSG_BAD_REQUEST)
+            return
+          }
+          await handleTrace(res, url, sessionID)
+          return
+        }
+        if (pathname.startsWith("/api/")) {
+          sendError(res, 404, MSG_NOT_FOUND)
+          return
+        }
+
+        await handleStatic(res, pathname)
+      } catch {
+        if (!res.headersSent) sendError(res, 500, MSG_INTERNAL)
+        else res.end()
+      }
+    })()
+  })
+
+  const traceServer: TraceServer = {
+    server,
+    get port(): number {
+      const address = server.address()
+      if (address !== null && typeof address === "object") return address.port
+      return boundPort ?? DEFAULT_PORT
+    },
+    listen(port: number = DEFAULT_PORT): Promise<number> {
+      return new Promise((resolvePromise, rejectPromise) => {
+        const onError = (error: Error): void => rejectPromise(error)
+        server.once("error", onError)
+        server.listen(port, "127.0.0.1", () => {
+          server.removeListener("error", onError)
+          const address = server.address()
+          boundPort =
+            address !== null && typeof address === "object" ? address.port : port
+          resolvePromise(boundPort)
+        })
+      })
+    },
+    close(): Promise<void> {
+      return new Promise((resolvePromise, rejectPromise) => {
+        if (!server.listening) {
+          resolvePromise()
+          return
+        }
+        server.close((error) => {
+          if (error) rejectPromise(error)
+          else resolvePromise()
+        })
+        // Drop idle keep-alive sockets so close() does not hang.
+        if (typeof server.closeIdleConnections === "function") {
+          server.closeIdleConnections()
+        }
+      })
+    },
+  }
+
+  return traceServer
+}
+
+/**
+ * Parse `--port` / `--dir` flags (also accepts `--port=<n>` / `--dir=<p>`).
+ * Unknown flags are ignored. Defaults: port 4310, dir = current directory.
+ */
+export function parseServerArgs(
+  argv: string[] = process.argv.slice(2),
+  cwd: string = process.cwd(),
+): { port: number; dir: string } {
+  let port = DEFAULT_PORT
+  let dir = cwd
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === "--port") {
+      const value = argv[i + 1]
+      const parsed = value !== undefined ? Number(value) : NaN
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65_535) {
+        port = parsed
+        i += 1
+      }
+    } else if (arg.startsWith("--port=")) {
+      const parsed = Number(arg.slice("--port=".length))
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65_535) port = parsed
+    } else if (arg === "--dir") {
+      const value = argv[i + 1]
+      if (value !== undefined && value.length > 0) {
+        dir = value
+        i += 1
+      }
+    } else if (arg.startsWith("--dir=")) {
+      const value = arg.slice("--dir=".length)
+      if (value.length > 0) dir = value
+    }
+  }
+  return { port, dir }
+}
