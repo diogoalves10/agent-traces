@@ -1,11 +1,14 @@
-// Local HTTP server and JSON API for agent-traces (task T03).
+// Local HTTP server and JSON API for agent-traces (tasks T03, T04).
 //
 // Binds only to 127.0.0.1, rejects requests whose Host header is not
 // 127.0.0.1:<port> / localhost:<port> (DNS rebinding protection), serves
 // the static UI from public/, and proxies session data from OpenCode
 // through the injected client and trace loader. UI-facing error messages
 // are pt-PT JSON { "error": "<message>" }; the OpenCode password is never
-// logged or sent to the browser.
+// logged or sent to the browser. `GET /api/live?dir=&session=` streams
+// Server-Sent Events (`sessions` and `trace` events) while at least one
+// client is connected, polling OpenCode every 1.5 s and heartbeating
+// every 15 s (both injectable for tests).
 
 import { createServer } from "node:http"
 import type { IncomingMessage, Server, ServerResponse } from "node:http"
@@ -15,6 +18,8 @@ import { loadTrace, OpencodeHttpError } from "./opencode.ts"
 import type { OpencodeClient } from "./opencode.ts"
 import { buildTrace, summarize } from "../core/trace.ts"
 import type { OpenCodeMessage, SessionInfo, Span } from "../core/trace.ts"
+import { changedSessions, traceVersion } from "../core/live.ts"
+import type { LiveSessionLike } from "../core/live.ts"
 
 export const DEFAULT_PORT = 4310
 export const DEFAULT_OPENCODE_PORT = 4311
@@ -66,6 +71,16 @@ export interface TraceServerOptions {
   listenPort?: number
   /** Clock, injectable for tests. Defaults to `Date.now`. */
   now?: () => number
+  /** Poll interval for `/api/live` while clients are connected (default 1500 ms). */
+  livePollMs?: number
+  /** Heartbeat comment interval for `/api/live` (default 15000 ms). */
+  liveHeartbeatMs?: number
+  /**
+   * Timer factory for `/api/live`, injectable so tests can drive polling
+   * and heartbeats with a fake clock. Defaults to the real timers.
+   */
+  setTimer?: (fn: () => void, ms: number) => unknown
+  clearTimer?: (handle: unknown) => void
 }
 
 export interface TraceServer {
@@ -396,6 +411,24 @@ export function createTraceServer(options: TraceServerOptions): TraceServer {
 
   let boundPort: number | undefined = options.listenPort
 
+  const livePollMs =
+    options.livePollMs !== undefined && Number.isFinite(options.livePollMs) && options.livePollMs > 0
+      ? options.livePollMs
+      : 1500
+  const liveHeartbeatMs =
+    options.liveHeartbeatMs !== undefined &&
+    Number.isFinite(options.liveHeartbeatMs) &&
+    options.liveHeartbeatMs > 0
+      ? options.liveHeartbeatMs
+      : 15000
+  const setTimer: (fn: () => void, ms: number) => unknown =
+    options.setTimer ?? ((fn, ms) => setInterval(fn, ms))
+  const clearTimer: (handle: unknown) => void =
+    options.clearTimer ??
+    ((handle) => {
+      clearInterval(handle as ReturnType<typeof setInterval>)
+    })
+
   function dirFrom(url: URL): string {
     const dir = url.searchParams.get("dir")
     return dir !== null && dir.length > 0 ? dir : defaultDir
@@ -463,6 +496,188 @@ export function createTraceServer(options: TraceServerOptions): TraceServer {
     sendFile(res, filePath, body)
   }
 
+  // --- live updates over SSE (T04) ---
+  //
+  // One shared poll loop serves every connected client. It starts when the
+  // first client connects and stops when the last one leaves (or when the
+  // server closes). Each tick lists the sessions of every watched
+  // directory, pushes a `sessions` event to the clients watching that
+  // directory when the shaped list changed, and pushes a `trace` event to
+  // the clients watching a session whose trace version changed. A
+  // heartbeat comment keeps proxies/browsers from timing the stream out.
+
+  interface LiveClient {
+    res: ServerResponse
+    dir: string
+    session: string | undefined
+    closed: boolean
+  }
+
+  const liveClients = new Set<LiveClient>()
+  let livePollTimer: unknown = undefined
+  let liveHeartbeatTimer: unknown = undefined
+  let livePolling = false
+  let liveClosed = false
+  // Last sent list per directory (shaped items, for SSE consumers and to
+  // seed late joiners) plus stamps built from those items for change
+  // detection. Stamps come from the shaped items so the status derived
+  // from the status map participates (raw OpenCode records have no
+  // `status` field). Cleared once the last client disconnects, so a
+  // reconnecting client always gets a fresh snapshot.
+  const liveSessionsCache = new Map<string, { items: unknown[]; stamps: LiveSessionLike[] }>()
+  // Last pushed trace version per directory+session key.
+  const liveTraceVersions = new Map<string, string>()
+  const liveKey = (dir: string, sessionID: string): string => `${dir} ${sessionID}`
+
+  function writeSse(res: ServerResponse, text: string): void {
+    try {
+      res.write(text)
+    } catch {
+      // Client went away mid-write; the close handler cleans up.
+    }
+  }
+
+  function writeSseEvent(res: ServerResponse, event: string, data: unknown): void {
+    writeSse(res, `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+  }
+
+  async function liveTick(): Promise<void> {
+    if (liveClosed || livePolling) return
+    livePolling = true
+    try {
+      const dirs = new Set<string>()
+      for (const c of liveClients) dirs.add(c.dir)
+
+      for (const dir of dirs) {
+        if (liveClosed) break
+        let sessions: unknown[]
+        try {
+          sessions = await client.listSessions(dir)
+        } catch {
+          continue
+        }
+        let statusMap: SessionStatusMap = {}
+        try {
+          statusMap = normalizeStatusMap(await client.getStatus(dir))
+        } catch {
+          statusMap = {}
+        }
+        const items = sessions
+          .map((session) => toSessionListItem(session, statusMap))
+          .filter((item): item is SessionListItem => item !== null)
+        // Change detection runs on stamps built from the shaped items
+        // (`updated` + status), so status flips from the status map count
+        // as changes even when `time.updated` is unchanged.
+        const stamps = items.map((item) => ({
+          id: item.id,
+          updated: item.updated,
+          status: item.status,
+        }))
+        const previous = liveSessionsCache.get(dir)
+        liveSessionsCache.set(dir, { items, stamps })
+        const changed = changedSessions(previous?.stamps ?? [], stamps)
+        if (previous === undefined || changed.length > 0) {
+          for (const c of liveClients) {
+            if (c.dir === dir && !c.closed) writeSseEvent(c.res, "sessions", items)
+          }
+        }
+
+        // Trace events for the sessions watched in this directory.
+        const watched = new Set<string>()
+        for (const c of liveClients) {
+          if (c.dir === dir && c.session !== undefined && c.session.length > 0) {
+            watched.add(c.session)
+          }
+        }
+        for (const sessionID of watched) {
+          if (liveClosed) break
+          let trace: Span
+          try {
+            trace = await loadTraceFn(dir, sessionID, nowFn())
+          } catch {
+            continue
+          }
+          const version = traceVersion(trace)
+          const key = liveKey(dir, sessionID)
+          if (liveTraceVersions.get(key) !== version) {
+            liveTraceVersions.set(key, version)
+            for (const c of liveClients) {
+              if (c.dir === dir && c.session === sessionID && !c.closed) {
+                writeSseEvent(c.res, "trace", trace)
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      livePolling = false
+    }
+  }
+
+  function startLiveLoop(): void {
+    if (liveClosed || livePollTimer !== undefined) return
+    livePollTimer = setTimer(() => {
+      void liveTick()
+    }, livePollMs)
+    liveHeartbeatTimer = setTimer(() => {
+      for (const c of liveClients) {
+        if (!c.closed) writeSse(c.res, ": heartbeat\n\n")
+      }
+    }, liveHeartbeatMs)
+    void liveTick()
+  }
+
+  function stopLiveLoop(): void {
+    if (livePollTimer !== undefined) {
+      clearTimer(livePollTimer)
+      livePollTimer = undefined
+    }
+    if (liveHeartbeatTimer !== undefined) {
+      clearTimer(liveHeartbeatTimer)
+      liveHeartbeatTimer = undefined
+    }
+  }
+
+  function handleLive(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    const dir = dirFrom(url)
+    const sessionParam = url.searchParams.get("session")
+    const session = sessionParam !== null && sessionParam.length > 0 ? sessionParam : undefined
+
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    })
+    // Flush headers immediately so the client sees the stream is open.
+    if (typeof res.flushHeaders === "function") res.flushHeaders()
+
+    const entry: LiveClient = { res, dir, session, closed: false }
+    liveClients.add(entry)
+    startLiveLoop()
+
+    // Seed a client that joins an already-running poll loop with the
+    // last sent snapshot; otherwise it would wait for the next change
+    // (and the poll loop only ticks again after `livePollMs`).
+    const cached = liveSessionsCache.get(dir)
+    if (cached !== undefined) writeSseEvent(res, "sessions", cached.items)
+
+    const detach = (): void => {
+      if (entry.closed) return
+      entry.closed = true
+      liveClients.delete(entry)
+      if (liveClients.size === 0) {
+        stopLiveLoop()
+        // Forget cached snapshots: the next client that connects starts a
+        // fresh poll loop and must receive an initial snapshot even
+        // though nothing changed since the previous disconnect.
+        liveSessionsCache.clear()
+        liveTraceVersions.clear()
+      }
+    }
+    res.on("close", detach)
+    req.on("close", detach)
+  }
+
   const server = createServer((req, res) => {
     void (async (): Promise<void> => {
       try {
@@ -496,6 +711,10 @@ export function createTraceServer(options: TraceServerOptions): TraceServer {
         }
         if (pathname === "/api/sessions") {
           await handleSessions(res, url)
+          return
+        }
+        if (pathname === "/api/live") {
+          handleLive(req, res, url)
           return
         }
         const traceMatch = /^\/api\/sessions\/([^/]+)\/trace$/.exec(pathname)
@@ -546,9 +765,31 @@ export function createTraceServer(options: TraceServerOptions): TraceServer {
     close(): Promise<void> {
       return new Promise((resolvePromise, rejectPromise) => {
         if (!server.listening) {
+          liveClosed = true
+          stopLiveLoop()
+          for (const c of [...liveClients]) {
+            c.closed = true
+            try {
+              c.res.end()
+            } catch {
+              // Already closed.
+            }
+          }
+          liveClients.clear()
           resolvePromise()
           return
         }
+        liveClosed = true
+        stopLiveLoop()
+        for (const c of [...liveClients]) {
+          c.closed = true
+          try {
+            c.res.end()
+          } catch {
+            // Already closed.
+          }
+        }
+        liveClients.clear()
         server.close((error) => {
           if (error) rejectPromise(error)
           else resolvePromise()

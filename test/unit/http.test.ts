@@ -442,3 +442,396 @@ test("server binds only to 127.0.0.1", async () => {
     rmSync(pub, { recursive: true, force: true })
   }
 })
+
+// --- live SSE endpoint (T04) ---
+//
+// The poll/heartbeat timers are injected, so these tests never wait on
+// real time: every tick is driven by invoking the captured timer
+// callbacks. Between ticks, a few `setImmediate` yields let the in-flight
+// async poll (fake client promises) settle before asserting.
+
+interface FakeTimers {
+  setTimer: (fn: () => void, ms: number) => unknown
+  clearTimer: (handle: unknown) => void
+  /** Fire every live poll timer once (intervals re-arm themselves). */
+  tickPolls(): void
+  tickHeartbeats(): void
+  /** Milliseconds of every interval that was created, in order. */
+  created: number[]
+  /** Number of intervals not yet cleared. */
+  active(): number
+  pollInterval: number
+  heartbeatInterval: number
+}
+
+function makeFakeTimers(pollInterval: number, heartbeatInterval: number): FakeTimers {
+  interface Entry {
+    fn: () => void
+    ms: number
+    active: boolean
+  }
+  const entries: Entry[] = []
+  const created: number[] = []
+  return {
+    setTimer: (fn, ms) => {
+      const entry: Entry = { fn, ms, active: true }
+      entries.push(entry)
+      created.push(ms)
+      return entry
+    },
+    clearTimer: (handle) => {
+      ;(handle as Entry).active = false
+    },
+    tickPolls: () => {
+      for (const entry of entries) {
+        if (entry.active && entry.ms === pollInterval) entry.fn()
+      }
+    },
+    tickHeartbeats: () => {
+      for (const entry of entries) {
+        if (entry.active && entry.ms === heartbeatInterval) entry.fn()
+      }
+    },
+    created,
+    active: () => entries.filter((entry) => entry.active).length,
+    pollInterval,
+    heartbeatInterval,
+  }
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise<void>((resolvePromise) => setImmediate(resolvePromise))
+  }
+}
+
+interface SseEvent {
+  event: string
+  data: string
+}
+
+interface SseClient {
+  /** Raw text received so far. */
+  text(): string
+  /** Parsed `event:`/`data:` pairs received so far. */
+  events(): SseEvent[]
+  /** Number of `: heartbeat` comment lines received so far. */
+  heartbeats(): number
+  close(): void
+}
+
+function connectSse(port: number, path: string): Promise<SseClient> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = httpGet(
+      { hostname: "127.0.0.1", port, path, headers: { accept: "text/event-stream" } },
+      (res) => {
+        let buf = ""
+        res.setEncoding("utf8")
+        res.on("data", (chunk: string) => {
+          buf += chunk
+        })
+        const client: SseClient = {
+          text: () => buf,
+          events: () => {
+            const out: SseEvent[] = []
+            let current: string | undefined
+            for (const line of buf.split("\n")) {
+              if (line.startsWith("event: ")) current = line.slice("event: ".length)
+              else if (line.startsWith("data: ") && current !== undefined) {
+                out.push({ event: current, data: line.slice("data: ".length) })
+                current = undefined
+              }
+            }
+            return out
+          },
+          heartbeats: () => (buf.match(/^: heartbeat$/gm) ?? []).length,
+          close: () => {
+            res.destroy()
+            req.destroy()
+          },
+        }
+        resolvePromise(client)
+      },
+    )
+    req.on("error", rejectPromise)
+  })
+}
+
+interface LiveMutableState {
+  sessions: unknown[]
+  status: unknown
+  listCalls: number
+}
+
+const LIVE_POLL_MS = 1000
+const LIVE_HEARTBEAT_MS = 15_000
+
+async function startLiveTestServer(
+  state: LiveMutableState,
+  loadTraceFn?: (dir: string, id: string, now: number) => Promise<Span>,
+): Promise<{ base: string; port: number; timers: FakeTimers; close(): Promise<void> }> {
+  const pub = makePublicDir()
+  const timers = makeFakeTimers(LIVE_POLL_MS, LIVE_HEARTBEAT_MS)
+  const client = makeFakeClient({
+    async listSessions() {
+      state.listCalls += 1
+      return state.sessions
+    },
+    async getStatus() {
+      return state.status
+    },
+  })
+  const traceServer = createTraceServer({
+    defaultDir: "C:\\default-dir",
+    publicDir: pub,
+    client,
+    loadTraceFn,
+    now: () => 1796924040000,
+    livePollMs: LIVE_POLL_MS,
+    liveHeartbeatMs: LIVE_HEARTBEAT_MS,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  })
+  const port = await traceServer.listen(0)
+  return {
+    base: `http://127.0.0.1:${port}`,
+    port,
+    timers,
+    async close() {
+      await traceServer.close()
+      rmSync(pub, { recursive: true, force: true })
+    },
+  }
+}
+
+test("GET /api/live streams the initial sessions snapshot with SSE headers", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const state: LiveMutableState = {
+    sessions: [sessionFixture],
+    status: { [sessionFixture.id]: { type: "busy" } },
+    listCalls: 0,
+  }
+  const server = await startLiveTestServer(state)
+  let sse: SseClient | undefined
+  try {
+    sse = await connectSse(server.port, "/api/live?dir=C%3A%5Cwork")
+    await settle()
+    const events = sse.events()
+    const sessionsEvents = events.filter((e) => e.event === "sessions")
+    assert.equal(sessionsEvents.length, 1)
+    const items = JSON.parse(sessionsEvents[0].data) as Array<Record<string, unknown>>
+    assert.equal(items.length, 1)
+    assert.equal(items[0]?.title, "fixture")
+    assert.equal(items[0]?.status, "running")
+  } finally {
+    sse?.close()
+    await settle()
+    await server.close()
+  }
+})
+
+test("GET /api/live returns text/event-stream headers", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const state: LiveMutableState = { sessions: [sessionFixture], status: {}, listCalls: 0 }
+  const server = await startLiveTestServer(state)
+  try {
+    const res = await fetch(`${server.base}/api/live`)
+    assert.equal(res.status, 200)
+    assert.match(res.headers.get("content-type") ?? "", /text\/event-stream/)
+    res.body?.cancel()
+  } finally {
+    await settle()
+    await server.close()
+  }
+})
+
+test("GET /api/live pushes updated sessions only when the list changes", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const state: LiveMutableState = {
+    sessions: [sessionFixture],
+    status: { [sessionFixture.id]: { type: "busy" } },
+    listCalls: 0,
+  }
+  const server = await startLiveTestServer(state)
+  let sse: SseClient | undefined
+  try {
+    sse = await connectSse(server.port, "/api/live")
+    await settle()
+    const initial = sse.events().filter((e) => e.event === "sessions").length
+    assert.equal(initial, 1)
+
+    // No change: the next poll must not emit another sessions event.
+    server.timers.tickPolls()
+    await settle()
+    assert.equal(sse.events().filter((e) => e.event === "sessions").length, 1)
+
+    // `time.updated` bump: the next poll pushes the new list.
+    state.sessions = [
+      {
+        ...(sessionFixture as unknown as Record<string, unknown>),
+        time: { created: 1796924026724, updated: 1796924039999 },
+      },
+    ]
+    server.timers.tickPolls()
+    await settle()
+    const bumped = sse.events().filter((e) => e.event === "sessions")
+    assert.equal(bumped.length, 2)
+    const items = JSON.parse(bumped[1].data) as Array<Record<string, unknown>>
+    assert.equal(items[0]?.updated, 1796924039999)
+  } finally {
+    sse?.close()
+    await settle()
+    await server.close()
+  }
+})
+
+test("GET /api/live pushes sessions when only the status flips", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const state: LiveMutableState = {
+    sessions: [sessionFixture],
+    status: { [sessionFixture.id]: { type: "busy" } },
+    listCalls: 0,
+  }
+  const server = await startLiveTestServer(state)
+  let sse: SseClient | undefined
+  try {
+    sse = await connectSse(server.port, "/api/live")
+    await settle()
+    assert.equal(sse.events().filter((e) => e.event === "sessions").length, 1)
+
+    // Same `time.updated`, but the session goes idle.
+    state.status = {}
+    server.timers.tickPolls()
+    await settle()
+    const events = sse.events().filter((e) => e.event === "sessions")
+    assert.equal(events.length, 2)
+    const items = JSON.parse(events[1].data) as Array<Record<string, unknown>>
+    assert.equal(items[0]?.status, "idle")
+  } finally {
+    sse?.close()
+    await settle()
+    await server.close()
+  }
+})
+
+test("GET /api/live emits trace events only when the watched trace changes", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const messagesFixture = readFixture<OpenCodeMessage[]>("messages.json")
+  const childFixture = readFixture<OpenCodeMessage[]>(
+    "child-ses_demo00000000000000000002.json",
+  )
+  const children: Record<string, OpenCodeMessage[]> = {
+    ses_demo00000000000000000002: childFixture,
+  }
+  const NOW = 1796924040000
+  const runningMessages = structuredClone(messagesFixture)
+  const last = runningMessages[2]
+  delete (last.info.time as { completed?: number }).completed
+  let currentMessages = runningMessages
+  const loadTraceFn = async (_dir: string, _id: string, now: number): Promise<Span> =>
+    buildTrace(sessionFixture, currentMessages, children, now)
+
+  const state: LiveMutableState = {
+    sessions: [sessionFixture],
+    status: { [sessionFixture.id]: { type: "busy" } },
+    listCalls: 0,
+  }
+  const server = await startLiveTestServer(state, loadTraceFn)
+  let sse: SseClient | undefined
+  try {
+    sse = await connectSse(server.port, `/api/live?session=${sessionFixture.id}`)
+    await settle()
+    const traces = () => sse?.events().filter((e) => e.event === "trace") ?? []
+    assert.equal(traces().length, 1)
+    const first = JSON.parse(traces()[0].data) as Span
+    assert.equal(first.kind, "session")
+    assert.equal(first.status, "running")
+
+    // Same trace on the next poll: no new trace event.
+    server.timers.tickPolls()
+    await settle()
+    assert.equal(traces().length, 1)
+
+    // The message completes: the trace version changes and is pushed.
+    currentMessages = messagesFixture
+    server.timers.tickPolls()
+    await settle()
+    assert.equal(traces().length, 2)
+    const done = JSON.parse(traces()[1].data) as Span
+    assert.equal(done.status, "warning")
+  } finally {
+    sse?.close()
+    await settle()
+    await server.close()
+  }
+})
+
+test("GET /api/live heartbeats every interval and stops polling after disconnect", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const state: LiveMutableState = { sessions: [sessionFixture], status: {}, listCalls: 0 }
+  const server = await startLiveTestServer(state)
+  let sse: SseClient | undefined
+  try {
+    sse = await connectSse(server.port, "/api/live")
+    await settle()
+    assert.ok(server.timers.active() >= 2, "poll and heartbeat intervals are running")
+
+    server.timers.tickHeartbeats()
+    await settle()
+    assert.equal(sse.heartbeats(), 1)
+    server.timers.tickHeartbeats()
+    await settle()
+    assert.equal(sse.heartbeats(), 2)
+
+    sse.close()
+    sse = undefined
+    await settle()
+    assert.equal(server.timers.active(), 0, "polling stops when the last client leaves")
+    const callsAtStop = state.listCalls
+    server.timers.tickPolls()
+    await settle()
+    assert.equal(state.listCalls, callsAtStop)
+  } finally {
+    sse?.close()
+    await settle()
+    await server.close()
+  }
+})
+
+test("GET /api/live seeds a late joiner with the current snapshot", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const state: LiveMutableState = { sessions: [sessionFixture], status: {}, listCalls: 0 }
+  const server = await startLiveTestServer(state)
+  let first: SseClient | undefined
+  let second: SseClient | undefined
+  try {
+    first = await connectSse(server.port, "/api/live")
+    await settle()
+    assert.equal(first.events().filter((e) => e.event === "sessions").length, 1)
+
+    second = await connectSse(server.port, "/api/live")
+    await settle()
+    const seeded = second.events().filter((e) => e.event === "sessions")
+    assert.equal(seeded.length, 1)
+    const items = JSON.parse(seeded[0].data) as Array<Record<string, unknown>>
+    assert.equal(items[0]?.title, "fixture")
+  } finally {
+    second?.close()
+    first?.close()
+    await settle()
+    await server.close()
+  }
+})
+
+test("GET /api/live rejects a bad Host header like every other route", async () => {
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const state: LiveMutableState = { sessions: [sessionFixture], status: {}, listCalls: 0 }
+  const server = await startLiveTestServer(state)
+  try {
+    const { status } = await rawGet(server.port, "/api/live", "evil.example.com:4310")
+    assert.equal(status, 403)
+  } finally {
+    await settle()
+    await server.close()
+  }
+})
