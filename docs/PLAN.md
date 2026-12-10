@@ -8,7 +8,7 @@ A local web page, in the style of the Google Cloud Agent Engine trace view, that
 
 ## How it is executed
 
-- **Workers:** each task is done by a headless **OpenCode** worker (`opencode run --model gateway/muse-ember --agent build --format json --auto`) through the `llm-gateway` proxy. Its permissions come from `OPENCODE_CONFIG_CONTENT`: bash limited to npm/node/read-only git/file listing, no network, nothing outside the work folder, no skills. The worker sessions show up in agent-traces itself (session title `worker <ID>`).
+- **Workers:** each task is done by a headless **OpenCode** worker (`opencode run --model gateway/muse-ember --agent build --format json --auto`) through the `model-proxy` proxy. Its permissions come from `OPENCODE_CONFIG_CONTENT`: bash limited to npm/node/read-only git/file listing, no network, nothing outside the work folder, no skills. The worker sessions show up in agent-traces itself (session title `worker <ID>`).
 - **Harness:** `harness/run-task.ps1 -Task <ID>` (add `-Worktree` to run tasks in parallel). It runs the worker, then the gates (`typecheck`, `build`, `test`) outside the worker, and stores the JSON events and the log in `harness/runs/`.
 - **Orchestrator:** the main session. It does not write task code. It picks the next task, reviews the diff and the report, and accepts (local commit) or sends it back with `-Feedback`.
 - **Worker rules:** `AGENTS.md`.
@@ -76,7 +76,7 @@ Times are epoch milliseconds from OpenCode. A span without an end (still running
 
 ## Phase 2: what the proxy did on each LLM call
 
-### T08 Gateway call log (repo `llm-gateway`, done by the orchestrator: that folder is not a git repo)
+### T08 Gateway call log (repo `model-proxy`, done by the orchestrator)
 - In `opencode_session.py`, log one JSON line per LLM call to `logs/calls.jsonl`: start/end time, session id used (`x-opencode-session`), requested alias, routed group (`@offpeak`), real deployment model, fallback used, status, latency, tokens, error class and short message. Rotate at 10 MB.
 - First check which session header OpenCode sends to the gateway provider; if none, record it and rely on T09's time matching.
 

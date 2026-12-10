@@ -132,6 +132,29 @@ body {
   background: var(--running);
 }
 
+/* Live badge states (T07): connecting/reconnecting use muted/warning
+   tones; offline greys out. The dot keeps pulsing while not connected. */
+.live-badge.live-connecting,
+.live-badge.live-reconnecting {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.live-badge.live-connecting::before,
+.live-badge.live-reconnecting::before {
+  background: var(--warning);
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+
+.live-badge.live-offline {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+}
+
+.live-badge.live-offline::before {
+  background: var(--idle-dot);
+}
+
 .main-layout {
   display: flex;
   flex: 1 1 auto;
@@ -698,7 +721,9 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .status-dot.running,
   .trace-status-dot.status-running,
-  .trace-bar.status-running {
+  .trace-bar.status-running,
+  .live-badge.live-connecting::before,
+  .live-badge.live-reconnecting::before {
     animation: none;
   }
 }

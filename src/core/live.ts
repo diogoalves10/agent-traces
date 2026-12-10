@@ -113,6 +113,131 @@ function hashText(text: string): string {
  * aside) produce the same version; any span appearing, ending, or changing
  * status changes it. `null`/`undefined` and malformed trees hash as empty.
  */
+/**
+ * Lifecycle of the browser's live (SSE) connection (task T07):
+ * `connecting` (first attempt in flight), `connected` (stream open),
+ * `reconnecting` (a retry is scheduled after a drop) and `offline`
+ * (retries exhausted / disabled). The UI dot and badge mirror this.
+ */
+export type LiveConnectionState = "connecting" | "connected" | "reconnecting" | "offline"
+
+/** Delay before the first reconnect attempt (ms). */
+export const LIVE_RECONNECT_BASE_MS = 1000
+
+/** Upper bound for the reconnect delay (ms). */
+export const LIVE_RECONNECT_MAX_MS = 30_000
+
+/**
+ * URL of the live SSE stream (`GET /api/live`), with `dir` and the watched
+ * `session` encoded as query parameters when present. Empty strings count
+ * as absent, matching the server (which then uses the default directory
+ * and watches no session).
+ */
+export function liveStreamUrl(dir?: string, session?: string): string {
+  const params = new URLSearchParams()
+  if (dir !== undefined && dir.length > 0) params.set("dir", dir)
+  if (session !== undefined && session.length > 0) params.set("session", session)
+  const query = params.toString()
+  return query.length > 0 ? `/api/live?${query}` : "/api/live"
+}
+
+/**
+ * Exponential backoff before a reconnect attempt: 1 s, 2 s, 4 s, 8 s, …
+ * capped at {@link LIVE_RECONNECT_MAX_MS}. `attempt` is the number of
+ * consecutive failures/errors so far (0 = first retry). Negative and
+ * non-finite attempts count as 0. Deterministic (no jitter) so the UI
+ * countdown and tests agree exactly.
+ */
+export function reconnectDelayMs(attempt: number): number {
+  const safe = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0
+  const delay = LIVE_RECONNECT_BASE_MS * 2 ** safe
+  return Math.min(delay, LIVE_RECONNECT_MAX_MS)
+}
+
+/** pt-PT badge label for a live connection state. */
+export function liveStatusText(state: LiveConnectionState): string {
+  switch (state) {
+    case "connected":
+      return "Em direto"
+    case "connecting":
+      return "A ligar…"
+    case "reconnecting":
+      return "A reconectar…"
+    case "offline":
+      return "Sem ligação"
+    default:
+      return "Sem ligação"
+  }
+}
+
+/**
+ * pt-PT countdown shown while a reconnect is scheduled, e.g.
+ * `"nova tentativa em 3 s"`. Sub-second delays read as `"nova tentativa
+ * em 1 s"` so the text never says 0 s. Invalid input yields "".
+ */
+export function liveRetryText(delayMs: number): string {
+  if (!Number.isFinite(delayMs)) return ""
+  const seconds = Math.max(1, Math.ceil(delayMs / 1000))
+  return `nova tentativa em ${seconds} s`
+}
+
+function allSpanIds(trace: Span | null | undefined): Set<string> {
+  const ids = new Set<string>()
+  if (!isRecord(trace)) return ids
+  const stack: Span[] = [trace as Span]
+  while (stack.length > 0) {
+    const span = stack.pop() as Span
+    if (typeof span.id === "string" && span.id.length > 0) ids.add(span.id)
+    const children = Array.isArray(span.children) ? span.children : []
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      const child = children[i]
+      if (isRecord(child)) stack.push(child as Span)
+    }
+  }
+  return ids
+}
+
+/**
+ * Which span stays selected after a live trace refresh: the previous
+ * selection when a span with that id still exists, otherwise the root.
+ * `null` when there is no (valid) trace.
+ */
+export function resolveSelectedSpan(
+  selectedId: string | null,
+  trace: Span | null | undefined,
+): string | null {
+  if (!isRecord(trace)) return null
+  const rootId = typeof (trace as Span).id === "string" ? (trace as Span).id : ""
+  if (rootId.length === 0) return null
+  if (selectedId !== null && selectedId.length > 0 && allSpanIds(trace).has(selectedId)) {
+    return selectedId
+  }
+  return rootId
+}
+
+/**
+ * Collapsed span ids that still exist in `trace`, in their original
+ * order. Lets a live refresh keep the user's expand/collapse state while
+ * forgetting spans that disappeared (e.g. a session that was replaced).
+ */
+export function pruneCollapsedIds(
+  collapsedIds: Iterable<string> | null | undefined,
+  trace: Span | null | undefined,
+): string[] {
+  if (collapsedIds === null || collapsedIds === undefined) return []
+  const ids = allSpanIds(trace)
+  const kept: string[] = []
+  for (const id of collapsedIds) {
+    if (typeof id === "string" && ids.has(id)) kept.push(id)
+  }
+  return kept
+}
+
+/** True when two trace versions differ (i.e. the trace must be re-rendered). */
+export function traceChangedSince(previousVersion: string, trace: Span | null | undefined): boolean {
+  return traceVersion(trace ?? null) !== previousVersion
+}
+
 export function traceVersion(trace: Span | null | undefined): string {
   let text = ""
   const stack: Span[] = []

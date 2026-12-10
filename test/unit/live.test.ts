@@ -1,7 +1,17 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-import { changedSessions, traceVersion } from "../../src/core/live.ts"
+import {
+  changedSessions,
+  liveRetryText,
+  liveStatusText,
+  liveStreamUrl,
+  pruneCollapsedIds,
+  reconnectDelayMs,
+  resolveSelectedSpan,
+  traceChangedSince,
+  traceVersion,
+} from "../../src/core/live.ts"
 import type { LiveSessionLike } from "../../src/core/live.ts"
 import { buildTrace } from "../../src/core/trace.ts"
 import type { OpenCodeMessage, SessionInfo, Span } from "../../src/core/trace.ts"
@@ -163,4 +173,76 @@ test("traceVersion changes when a span's end appears (running -> completed)", ()
   const runningTrace = buildTrace(fixtureSession, running, children, NOW)
   const doneTrace = buildTrace(fixtureSession, fixtureMessages, children, NOW)
   assert.notEqual(traceVersion(runningTrace), traceVersion(doneTrace))
+})
+
+// --- live SSE client helpers (T07) ---
+
+test("liveStreamUrl encodes dir/session and omits empty params", () => {
+  assert.equal(liveStreamUrl(), "/api/live")
+  assert.equal(liveStreamUrl(""), "/api/live")
+  assert.equal(liveStreamUrl("C:\\work"), "/api/live?dir=C%3A%5Cwork")
+  assert.equal(liveStreamUrl(undefined, "ses_1"), "/api/live?session=ses_1")
+  assert.equal(
+    liveStreamUrl("C:\\a b", "ses x/y"),
+    "/api/live?dir=C%3A%5Ca+b&session=ses+x%2Fy",
+  )
+  assert.equal(liveStreamUrl("C:\\work", ""), "/api/live?dir=C%3A%5Cwork")
+})
+
+test("reconnectDelayMs grows exponentially and is capped", () => {
+  assert.equal(reconnectDelayMs(0), 1000)
+  assert.equal(reconnectDelayMs(1), 2000)
+  assert.equal(reconnectDelayMs(2), 4000)
+  assert.equal(reconnectDelayMs(3), 8000)
+  assert.equal(reconnectDelayMs(4), 16_000)
+  assert.equal(reconnectDelayMs(5), 30_000)
+  assert.equal(reconnectDelayMs(20), 30_000)
+  // Tolerant of odd input: negative/NaN count as the first retry.
+  assert.equal(reconnectDelayMs(-3), 1000)
+  assert.equal(reconnectDelayMs(Number.NaN), 1000)
+  assert.equal(reconnectDelayMs(1.9), 2000)
+})
+
+test("liveStatusText gives pt-PT labels for every connection state", () => {
+  assert.equal(liveStatusText("connected"), "Em direto")
+  assert.equal(liveStatusText("connecting"), "A ligar…")
+  assert.equal(liveStatusText("reconnecting"), "A reconectar…")
+  assert.equal(liveStatusText("offline"), "Sem ligação")
+})
+
+test("liveRetryText rounds up to whole seconds, at least 1 s", () => {
+  assert.equal(liveRetryText(1000), "nova tentativa em 1 s")
+  assert.equal(liveRetryText(400), "nova tentativa em 1 s")
+  assert.equal(liveRetryText(1500), "nova tentativa em 2 s")
+  assert.equal(liveRetryText(30_000), "nova tentativa em 30 s")
+  assert.equal(liveRetryText(Number.NaN), "")
+})
+
+test("resolveSelectedSpan keeps a surviving selection, else falls back to the root", () => {
+  const tree = span({ id: "session:1", children: [span({ id: "tool:1" })] })
+  assert.equal(resolveSelectedSpan("tool:1", tree), "tool:1")
+  assert.equal(resolveSelectedSpan("gone", tree), "session:1")
+  assert.equal(resolveSelectedSpan(null, tree), "session:1")
+  assert.equal(resolveSelectedSpan("", tree), "session:1")
+  assert.equal(resolveSelectedSpan("tool:1", null), null)
+  assert.equal(resolveSelectedSpan("tool:1", undefined), null)
+})
+
+test("pruneCollapsedIds keeps only ids present in the new trace", () => {
+  const tree = span({ id: "session:1", children: [span({ id: "tool:1" })] })
+  assert.deepEqual(pruneCollapsedIds(new Set(["tool:1", "gone"]), tree), ["tool:1"])
+  assert.deepEqual(pruneCollapsedIds(["session:1"], tree), ["session:1"])
+  assert.deepEqual(pruneCollapsedIds(new Set(["tool:1"]), null), [])
+  assert.deepEqual(pruneCollapsedIds(undefined, tree), [])
+  assert.deepEqual(pruneCollapsedIds(null, tree), [])
+})
+
+test("traceChangedSince compares against the last pushed version", () => {
+  const a = span({ end: 200 })
+  const b = structuredClone(a)
+  assert.equal(traceChangedSince(traceVersion(a), b), false)
+  b.end = 300
+  assert.equal(traceChangedSince(traceVersion(a), b), true)
+  assert.equal(traceChangedSince(traceVersion(null), b), true)
+  assert.equal(traceChangedSince(traceVersion(null), null), false)
 })

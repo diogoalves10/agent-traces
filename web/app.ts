@@ -1,8 +1,18 @@
-// UI shell, session list (task T05) and trace waterfall with details
-// panel (task T06). Live SSE updates are T07. All user-facing text is
+// UI shell, session list (task T05), trace waterfall with details panel
+// (task T06) and live SSE updates (task T07). All user-facing text is
 // pt-PT. Nodes are built with textContent only — never innerHTML with
 // data (AGENTS.md rule 5).
 
+import {
+  changedSessions,
+  liveRetryText,
+  liveStatusText,
+  liveStreamUrl,
+  pruneCollapsedIds,
+  reconnectDelayMs,
+  resolveSelectedSpan,
+} from "../src/core/live.ts"
+import type { LiveConnectionState, LiveSessionLike } from "../src/core/live.ts"
 import {
   filterSessions,
   formatCost,
@@ -45,6 +55,18 @@ import {
 
 type FetchJson = (url: string) => Promise<unknown>
 
+/** Consecutive SSE failures tolerated before the badge reads offline. */
+const LIVE_MAX_ATTEMPTS = 8
+
+/** Scroll/focus snapshot taken before a live re-render and restored after. */
+interface LiveViewSnapshot {
+  sessionScrollTop: number
+  traceScrollTop: number
+  detailsScrollTop: number
+  focusSpanId: string | null
+  focusSessionId: string | null
+}
+
 interface AppState {
   dir: string | undefined
   projects: ProjectEntry[]
@@ -63,6 +85,12 @@ interface AppState {
   filterStatus: SessionStatusFilter
   loading: boolean
   error: string | null
+  /** UI live connection state (T07). */
+  liveState: LiveConnectionState
+  /** Consecutive SSE failures since the last successful connection. */
+  liveFailures: number
+  /** MS until the next reconnect attempt (0 while connected/connecting). */
+  liveRetryDelayMs: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -706,12 +734,129 @@ interface UiRefs {
   refreshButton: HTMLButtonElement
 }
 
+function renderLiveBadge(state: AppState, badge: HTMLSpanElement): void {
+  const text = liveStatusText(state.liveState)
+  const retry =
+    state.liveState === "reconnecting" && state.liveRetryDelayMs > 0
+      ? ` · ${liveRetryText(state.liveRetryDelayMs)}`
+      : ""
+  badge.textContent = `${text}${retry}`
+  badge.classList.remove(
+    "live-connecting",
+    "live-connected",
+    "live-reconnecting",
+    "live-offline",
+  )
+  badge.classList.add(`live-${state.liveState}`)
+  badge.title =
+    state.liveState === "connected"
+      ? "Ligação em direto: a lista e o trace atualizam automaticamente"
+      : "Ligação em direto indisponível: use o botão Atualizar"
+  badge.setAttribute("aria-label", badge.textContent)
+}
+
+function snapshotLiveView(refs: UiRefs): LiveViewSnapshot {
+  const active = document.activeElement as HTMLElement | null
+  let focusSpanId: string | null = null
+  let focusSessionId: string | null = null
+  if (active !== null && active instanceof HTMLElement) {
+    const spanId = active.dataset.spanId
+    if (typeof spanId === "string" && spanId.length > 0 && refs.traceArea.contains(active)) {
+      focusSpanId = spanId
+    }
+    const sessionId = active.dataset.sessionId
+    if (
+      typeof sessionId === "string" &&
+      sessionId.length > 0 &&
+      refs.sessionList.contains(active)
+    ) {
+      focusSessionId = sessionId
+    }
+  }
+  return {
+    sessionScrollTop: refs.sessionList.scrollTop,
+    traceScrollTop: refs.traceArea.scrollTop,
+    detailsScrollTop: refs.detailsPanel.scrollTop,
+    focusSpanId,
+    focusSessionId,
+  }
+}
+
+function restoreLiveView(refs: UiRefs, snapshot: LiveViewSnapshot): void {
+  refs.sessionList.scrollTop = snapshot.sessionScrollTop
+  refs.traceArea.scrollTop = snapshot.traceScrollTop
+  refs.detailsPanel.scrollTop = snapshot.detailsScrollTop
+  if (snapshot.focusSpanId !== null) {
+    const row = refs.traceArea.querySelector<HTMLElement>(
+      `[data-span-id="${CSS.escape(snapshot.focusSpanId)}"]`,
+    )
+    row?.focus()
+  }
+  if (snapshot.focusSessionId !== null) {
+    const row = refs.sessionList.querySelector<HTMLElement>(
+      `[data-session-id="${CSS.escape(snapshot.focusSessionId)}"]`,
+    )
+    row?.focus()
+  }
+}
+
+/**
+ * Apply an SSE list/trace push in place: swap the data, keep collapsed
+ * rows, the selected span and the scroll position, and only redraw the
+ * panels that actually changed. `rerender` is `renderAll`, but narrowed
+ * here so the live wiring can live next to the renderer.
+ */
+function applyLiveSessions(
+  state: AppState,
+  refs: UiRefs,
+  rerender: () => void,
+  items: SessionEntry[],
+): void {
+  const previous = state.sessions
+  const stamps = (list: SessionEntry[]): LiveSessionLike[] =>
+    list.map((entry) => ({
+      id: entry.id,
+      updated: entry.updated,
+      status: entry.status,
+    }))
+  if (changedSessions(stamps(previous), stamps(items)).length === 0) return
+  state.sessions = items
+  state.error = null
+  const snapshot = snapshotLiveView(refs)
+  rerender()
+  restoreLiveView(refs, snapshot)
+}
+
+function applyLiveTrace(
+  state: AppState,
+  refs: UiRefs,
+  rerender: () => void,
+  trace: Span,
+): void {
+  // The trace is for the session the user was watching when the stream
+  // request was made; if they have since picked another session, ignore
+  // it (a reconnect with the new session param will follow).
+  if (state.selectedId === null) return
+  const isForSelected = trace.id === `session:${state.selectedId}`
+  const hasSelected = state.trace !== null && state.trace.id === trace.id
+  if (!isForSelected && !hasSelected) return
+  adoptTrace(state, trace)
+  const snapshot = snapshotLiveView(refs)
+  rerender()
+  restoreLiveView(refs, snapshot)
+}
+
+/** The live manager for this screen; set by `main()` before first render. */
+let currentLive: LiveManager | undefined
+
 function renderAll(state: AppState, refs: UiRefs): void {
+  renderLiveBadge(state, refs.liveBadge)
   renderSessionList(
     refs.sessionList,
     state,
     (id) => {
-      void selectSession(state, refs, id)
+      if (currentLive !== undefined) selectSessionAndWatch(state, refs, id, currentLive)
+      else void selectSession(state, refs, id)
     },
     () => {
       void loadSessions(state, fetchJsonDefault, () => renderAll(state, refs))
@@ -785,6 +930,21 @@ async function loadSessions(
   rerender()
 }
 
+/**
+ * Adopt a freshly loaded (or SSE-pushed) trace without disturbing the
+ * user's tree state: keep the selected span when it still exists (else
+ * fall back to the root) and prune collapsed ids that are gone. Used by
+ * the initial load (where the sets are empty, so behaviour is unchanged)
+ * and by live updates.
+ */
+function adoptTrace(state: AppState, trace: Span): void {
+  state.traceError = null
+  const previousSelected = state.selectedSpanId
+  state.trace = trace
+  state.collapsedSpanIds = new Set(pruneCollapsedIds(state.collapsedSpanIds, trace))
+  state.selectedSpanId = resolveSelectedSpan(previousSelected, trace) ?? trace.id
+}
+
 async function loadTrace(state: AppState, fetchJson: FetchJson): Promise<void> {
   if (state.selectedId === null) {
     state.trace = null
@@ -796,16 +956,11 @@ async function loadTrace(state: AppState, fetchJson: FetchJson): Promise<void> {
   state.traceError = null
   try {
     const payload = await fetchJson(tracePath(state, state.selectedId))
-    state.trace = isValidTrace(payload) ? payload : null
-    if (state.trace === null) state.traceError = "O trace recebido não é válido."
-    else {
-      state.collapsedSpanIds = new Set()
-      if (
-        state.selectedSpanId === null ||
-        findSpan(state.trace, state.selectedSpanId) === undefined
-      ) {
-        state.selectedSpanId = state.trace.id
-      }
+    if (!isValidTrace(payload)) {
+      state.trace = null
+      state.traceError = "O trace recebido não é válido."
+    } else {
+      adoptTrace(state, payload)
     }
   } catch (error) {
     state.trace = null
@@ -818,12 +973,142 @@ async function loadTrace(state: AppState, fetchJson: FetchJson): Promise<void> {
   }
 }
 
+/** Live SSE (EventSource) manager for the current dir/session. */
+interface LiveManager {
+  /** (Re)connect with the current `state.dir` / `state.selectedId`. */
+  restart(): void
+  /** Close the stream and cancel any pending reconnect. */
+  close(): void
+}
+
+function createLiveManager(state: AppState, refs: UiRefs, rerender: () => void): LiveManager {
+  let source: EventSource | undefined
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let closed = false
+
+  const clearRetry = (): void => {
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer)
+      retryTimer = undefined
+    }
+  }
+
+  const teardown = (): void => {
+    if (source !== undefined) {
+      source.close()
+      source = undefined
+    }
+    clearRetry()
+  }
+
+  const scheduleRetry = (): void => {
+    clearRetry()
+    const failure = state.liveFailures
+    state.liveFailures = failure + 1
+    if (state.liveFailures > LIVE_MAX_ATTEMPTS) {
+      state.liveState = "offline"
+      state.liveRetryDelayMs = 0
+      rerender()
+      return
+    }
+    const delay = reconnectDelayMs(failure)
+    state.liveState = "reconnecting"
+    state.liveRetryDelayMs = delay
+    rerender()
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined
+      connect()
+    }, delay)
+  }
+
+  function connect(): void {
+    if (closed) return
+    teardown()
+    state.liveState =
+      state.liveFailures > 0 ? "reconnecting" : "connecting"
+    state.liveRetryDelayMs = 0
+    rerender()
+    if (typeof EventSource === "undefined") {
+      scheduleRetry()
+      return
+    }
+    const url = liveStreamUrl(state.dir, state.selectedId ?? undefined)
+    const stream = new EventSource(url)
+    source = stream
+
+    stream.onopen = () => {
+      if (source !== stream) return
+      state.liveFailures = 0
+      state.liveRetryDelayMs = 0
+      state.liveState = "connected"
+      rerender()
+    }
+    stream.onerror = () => {
+      if (source !== stream) return
+      stream.close()
+      source = undefined
+      scheduleRetry()
+    }
+    stream.addEventListener("sessions", (event) => {
+      if (source !== stream || !(event instanceof MessageEvent)) return
+      try {
+        const payload: unknown = JSON.parse(String(event.data))
+        if (!Array.isArray(payload)) return
+        const items = parseSessions(payload)
+        applyLiveSessions(state, refs, rerender, items)
+      } catch {
+        // Malformed push: keep the current list.
+      }
+    })
+    stream.addEventListener("trace", (event) => {
+      if (source !== stream || !(event instanceof MessageEvent)) return
+      try {
+        const payload: unknown = JSON.parse(String(event.data))
+        if (!isValidTrace(payload)) return
+        applyLiveTrace(state, refs, rerender, payload)
+      } catch {
+        // Malformed push: keep the current trace.
+      }
+    })
+  }
+
+  return {
+    restart() {
+      // A new dir/session is a new stream; reset the failure counter so a
+      // long-offline badge does not stick across a project switch.
+      state.liveFailures = 0
+      state.liveRetryDelayMs = 0
+      state.liveState = "connecting"
+      connect()
+    },
+    close() {
+      closed = true
+      teardown()
+    },
+  }
+}
+
 async function selectSession(state: AppState, refs: UiRefs, id: string): Promise<void> {
   state.selectedId = id
   state.initialId = null
   renderAll(state, refs)
   await loadTrace(state, fetchJsonDefault)
   renderAll(state, refs)
+}
+
+/**
+ * Select a session and (re)watch its trace over SSE. The stream is
+ * restarted only when the id actually changes; clicking the already
+ * selected row keeps the live connection (and its failure counter).
+ * `live` is the manager created by `main()` and attached before the
+ * first render.
+ */
+function selectSessionAndWatch(state: AppState, refs: UiRefs, id: string, live: LiveManager): void {
+  const changed = state.selectedId !== id
+  void (async (): Promise<void> => {
+    await selectSession(state, refs, id)
+    if (changed) live.restart()
+  })()
 }
 
 function fillProjectSelect(
@@ -879,6 +1164,9 @@ async function main(): Promise<void> {
     filterStatus: "all",
     loading: false,
     error: null,
+    liveState: "connecting",
+    liveFailures: 0,
+    liveRetryDelayMs: 0,
   }
 
   // --- layout shell (built with DOM APIs; static labels via textContent) ---
@@ -891,8 +1179,8 @@ async function main(): Promise<void> {
   const projectSelect = el("select", "project-select")
   projectSelect.setAttribute("aria-label", "Projeto")
   topBarControls.appendChild(projectSelect)
-  const liveBadge = el("span", "live-badge", "Em direto")
-  liveBadge.title = "A ligação em direto é ativada na tarefa T07"
+  const liveBadge = el("span", "live-badge live-connecting", "A ligar…")
+  liveBadge.title = "A ligar à vista em direto…"
   topBarControls.appendChild(liveBadge)
   topBar.appendChild(topBarControls)
   shell.appendChild(topBar)
@@ -954,6 +1242,8 @@ async function main(): Promise<void> {
     refreshButton,
   }
   const rerender = (): void => renderAll(state, refs)
+  const live = createLiveManager(state, refs, rerender)
+  currentLive = live
 
   projectSelect.addEventListener("change", () => {
     const option = projectSelect.selectedOptions[0]
@@ -961,13 +1251,17 @@ async function main(): Promise<void> {
       option !== undefined && typeof option.dataset.dir === "string" && option.dataset.dir.length > 0
         ? option.dataset.dir
         : undefined
+    const previousDir = state.dir
     state.dir = dir
     state.selectedId = null
     state.initialId = null
     state.trace = null
     state.traceError = null
+    state.traceLoading = false
     state.collapsedSpanIds = new Set()
     state.selectedSpanId = null
+    rerender()
+    if (previousDir !== dir) live.restart()
     void loadSessions(state, fetchJsonDefault, rerender)
   })
 
@@ -990,6 +1284,8 @@ async function main(): Promise<void> {
         await loadTrace(state, fetchJsonDefault)
         rerender()
       }
+      // A manual refresh is also a chance to revive a dead live stream.
+      if (state.liveState === "offline") live.restart()
     })()
   })
 
@@ -1016,6 +1312,7 @@ async function main(): Promise<void> {
     await loadTrace(state, fetchJsonDefault)
   }
   rerender()
+  live.restart()
 }
 
 void main().catch(() => {
