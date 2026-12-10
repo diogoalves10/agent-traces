@@ -1,12 +1,12 @@
-// UI shell and session list (task T05). The trace waterfall is T06 and the
-// live SSE updates are T07; this file builds the layout (top bar, session
-// list, trace area, details panel) and the session list behaviour against
-// the T03 JSON API. All user-facing text is pt-PT. Nodes are built with
-// textContent only — never innerHTML with data (AGENTS.md rule 5).
+// UI shell, session list (task T05) and trace waterfall with details
+// panel (task T06). Live SSE updates are T07. All user-facing text is
+// pt-PT. Nodes are built with textContent only — never innerHTML with
+// data (AGENTS.md rule 5).
 
 import {
   filterSessions,
   formatCost,
+  formatDateTime,
   formatDuration,
   formatRelativeTime,
   formatTokens,
@@ -25,6 +25,23 @@ import type {
   SessionEntry,
   SessionStatusFilter,
 } from "../src/core/format.ts"
+import { summarize } from "../src/core/trace.ts"
+import type { Span } from "../src/core/trace.ts"
+import {
+  axisTicks,
+  findSpan,
+  spanBar,
+  spanCost,
+  spanDurationMs,
+  spanError,
+  spanEventLabel,
+  spanKindIcon,
+  spanKindLabel,
+  spanStatusLabel,
+  spanTokens,
+  traceWindow,
+  visibleSpans,
+} from "../src/core/waterfall.ts"
 
 type FetchJson = (url: string) => Promise<unknown>
 
@@ -35,9 +52,13 @@ interface AppState {
   selectedId: string | null
   /** Session id taken from the URL before the first list load. */
   initialId: string | null
-  trace: unknown
+  trace: Span | null
   traceLoading: boolean
   traceError: string | null
+  /** Span ids collapsed in the trace tree. */
+  collapsedSpanIds: Set<string>
+  /** Currently selected span in the trace tree. */
+  selectedSpanId: string | null
   filterText: string
   filterStatus: SessionStatusFilter
   loading: boolean
@@ -46,6 +67,62 @@ interface AppState {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isSpanLike(value: unknown): value is Span {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.kind === "string" &&
+    typeof value.start === "number" &&
+    Array.isArray(value.children)
+  )
+}
+
+function isValidTrace(value: unknown): value is Span {
+  return isSpanLike(value)
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function formatAttributeValue(value: unknown): string {
+  if (typeof value === "string") return value
+  if (typeof value === "number" || typeof value === "boolean") return String(value)
+  try {
+    const text = JSON.stringify(value)
+    return text !== undefined ? text : ""
+  } catch {
+    return ""
+  }
+}
+
+function spanHasChildren(span: Span): boolean {
+  return Array.isArray(span.children) && span.children.length > 0
+}
+
+function spanDurationText(span: Span, now: number): string {
+  return formatDuration(spanDurationMs(span, now))
+}
+
+function spanTokensText(span: Span): string | undefined {
+  const tokens = spanTokens(span)
+  if (tokens === undefined) return undefined
+  return `${formatTokens(tokens.total)} tokens`
+}
+
+function spanRowMeta(span: Span, now: number): string {
+  const parts: string[] = [spanDurationText(span, now)]
+  const tokens = spanTokensText(span)
+  if (tokens !== undefined) parts.push(tokens)
+  const error = spanError(span)
+  if (error !== undefined) parts.push(error)
+  return parts.join(" · ")
 }
 
 function apiErrorMessage(payload: unknown, fallback: string): string {
@@ -232,7 +309,131 @@ function renderSessionList(
   container.appendChild(list)
 }
 
-function renderTraceArea(container: HTMLElement, state: AppState): void {
+const KIND_LABELS: Record<string, string> = {
+  session: "Sessão",
+  turn: "Turno",
+  step: "Passo",
+  tool: "Ferramenta",
+  subagent: "Subagente",
+}
+
+function kindLabel(kind: string): string {
+  return KIND_LABELS[kind] ?? spanKindLabel(kind as Span["kind"])
+}
+
+function buildTraceSummaryLine(trace: Span, now: number): string {
+  const summary = summarize(trace)
+  const parts: string[] = [
+    `Duração ${formatDuration(summary.duration)}`,
+    `${formatTokens(summary.tokens.total)} tokens`,
+    formatCost(summary.cost),
+    summary.toolCalls === 1 ? "1 chamada de ferramenta" : `${summary.toolCalls} chamadas de ferramenta`,
+  ]
+  if (summary.errors > 0) {
+    parts.push(summary.errors === 1 ? "1 erro" : `${summary.errors} erros`)
+  }
+  if (summary.warnings > 0) {
+    parts.push(summary.warnings === 1 ? "1 aviso" : `${summary.warnings} avisos`)
+  }
+  return parts.join(" · ")
+}
+
+function buildTraceHeader(trace: Span, now: number): HTMLElement {
+  const header = el("div", "trace-header")
+  const title = el("h2", "trace-title", trace.name)
+  title.title = trace.name
+  header.appendChild(title)
+  header.appendChild(el("p", "trace-summary", buildTraceSummaryLine(trace, now)))
+  const status = spanStatusLabel(trace.status)
+  const statusBadge = el("span", `badge status-${trace.status}`, status)
+  statusBadge.title = status
+  header.appendChild(statusBadge)
+  return header
+}
+
+function buildTraceRow(
+  rowSpan: Span,
+  depth: number,
+  window: ReturnType<typeof traceWindow>,
+  state: AppState,
+  now: number,
+  callbacks: {
+    onSelect: (id: string) => void
+    onToggle: (id: string) => void
+  },
+): HTMLElement {
+  const selected = state.selectedSpanId === rowSpan.id
+  const row = el("div", "trace-row")
+  row.dataset.spanId = rowSpan.id
+  row.setAttribute("role", "treeitem")
+  row.setAttribute("aria-selected", selected ? "true" : "false")
+  const expanded = !state.collapsedSpanIds.has(rowSpan.id)
+  if (spanHasChildren(rowSpan)) {
+    row.setAttribute("aria-expanded", expanded ? "true" : "false")
+  }
+  if (selected) row.classList.add("selected")
+  row.tabIndex = selected ? 0 : -1
+
+  const nameCell = el("span", "trace-name-cell")
+  nameCell.style.paddingLeft = `${depth * 18}px`
+  row.appendChild(nameCell)
+
+  if (spanHasChildren(rowSpan)) {
+    const toggle = el("button", "trace-toggle", expanded ? "▾" : "▸")
+    toggle.type = "button"
+    toggle.setAttribute(
+      "aria-label",
+      expanded ? "Recolher ramo" : "Expandir ramo",
+    )
+    toggle.dataset.spanId = rowSpan.id
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation()
+      callbacks.onToggle(rowSpan.id)
+    })
+    nameCell.appendChild(toggle)
+  } else {
+    nameCell.appendChild(el("span", "trace-toggle-placeholder", ""))
+  }
+
+  const icon = el("span", `trace-kind-icon kind-${rowSpan.kind}`, spanKindIcon(rowSpan.kind))
+  icon.setAttribute("aria-hidden", "true")
+  icon.title = kindLabel(rowSpan.kind)
+  nameCell.appendChild(icon)
+
+  const label = el("span", "trace-name", rowSpan.name)
+  label.title = rowSpan.name
+  nameCell.appendChild(label)
+
+  const status = spanStatusLabel(rowSpan.status)
+  const statusDot = el("span", `trace-status-dot status-${rowSpan.status}`)
+  statusDot.setAttribute("aria-hidden", "true")
+  statusDot.title = status
+  nameCell.appendChild(statusDot)
+
+  row.appendChild(el("span", "trace-meta", spanRowMeta(rowSpan, now)))
+
+  const barTrack = el("span", "trace-bar-track")
+  const bar = spanBar(rowSpan, window)
+  const barFill = el("span", `trace-bar kind-${rowSpan.kind} status-${rowSpan.status}`)
+  barFill.style.left = `${bar.offsetPct}%`
+  barFill.style.width = `${bar.widthPct}%`
+  barFill.title = `${rowSpan.name} · ${spanDurationText(rowSpan, now)} · ${status}`
+  barTrack.appendChild(barFill)
+  row.appendChild(barTrack)
+
+  row.addEventListener("click", () => callbacks.onSelect(rowSpan.id))
+  row.addEventListener("keydown", (event) => {
+    handleTraceRowKeydown(event, state, callbacks)
+  })
+
+  return row
+}
+
+function renderTraceArea(
+  container: HTMLElement,
+  state: AppState,
+  callbacks: { onSelectSpan: (id: string) => void; onToggleSpan: (id: string) => void },
+): void {
   container.replaceChildren()
   if (state.selectedId === null) {
     container.appendChild(el("p", "empty-state", "Selecione uma sessão para ver o trace."))
@@ -246,13 +447,190 @@ function renderTraceArea(container: HTMLElement, state: AppState): void {
     container.appendChild(el("p", "empty-state", "A carregar o trace…"))
     return
   }
-  if (state.trace !== null && state.trace !== undefined) {
-    container.appendChild(
-      el("p", "trace-placeholder", "O trace será apresentado aqui (tarefa T06)."),
-    )
+  if (!isValidTrace(state.trace)) {
+    container.appendChild(el("p", "empty-state", "Selecione uma sessão para ver o trace."))
     return
   }
-  container.appendChild(el("p", "empty-state", "Selecione uma sessão para ver o trace."))
+  const trace = state.trace
+  const now = Date.now()
+  container.appendChild(buildTraceHeader(trace, now))
+
+  const window = traceWindow(trace)
+  const axis = el("div", "trace-axis")
+  axis.setAttribute("aria-hidden", "true")
+  for (const tick of axisTicks(window)) {
+    const tickEl = el("span", "trace-axis-tick", tick.label)
+    tickEl.style.left = `${tick.offsetPct}%`
+    axis.appendChild(tickEl)
+  }
+  const axisSpacer = el("span", "trace-axis-spacer")
+  const axisTrack = el("span", "trace-axis-track")
+  axisTrack.appendChild(axis)
+  axisSpacer.appendChild(axisTrack)
+  container.appendChild(axisSpacer)
+
+  const tree = el("div", "trace-tree")
+  tree.setAttribute("role", "tree")
+  tree.setAttribute("aria-label", "Árvore de spans")
+  const rows = visibleSpans(trace, state.collapsedSpanIds)
+  for (const visible of rows) {
+    tree.appendChild(
+      buildTraceRow(visible.span, visible.depth, window, state, now, {
+        onSelect: callbacks.onSelectSpan,
+        onToggle: callbacks.onToggleSpan,
+      }),
+    )
+  }
+  container.appendChild(tree)
+}
+
+function handleTraceRowKeydown(
+  event: KeyboardEvent,
+  state: AppState,
+  callbacks: { onSelect: (id: string) => void; onToggle: (id: string) => void },
+): void {
+  if (state.trace === null) return
+  const rows = visibleSpans(state.trace, state.collapsedSpanIds)
+  const currentIndex = rows.findIndex((row) => row.span.id === state.selectedSpanId)
+  const key = event.key
+
+  if (key === "ArrowDown" || key === "ArrowUp") {
+    event.preventDefault()
+    const nextIndex =
+      key === "ArrowDown"
+        ? Math.min(rows.length - 1, currentIndex + 1)
+        : Math.max(0, currentIndex - 1)
+    const next = rows[nextIndex]
+    if (next !== undefined) callbacks.onSelect(next.span.id)
+    return
+  }
+  if (key === "ArrowRight" || key === "ArrowLeft") {
+    event.preventDefault()
+    if (state.selectedSpanId === null) return
+    const current = findSpan(state.trace, state.selectedSpanId)
+    if (current === undefined || !spanHasChildren(current)) return
+    const collapsed = state.collapsedSpanIds.has(current.id)
+    if (key === "ArrowRight" && collapsed) callbacks.onToggle(current.id)
+    else if (key === "ArrowLeft" && !collapsed) callbacks.onToggle(current.id)
+    return
+  }
+  if (key === "Enter" || key === " ") {
+    event.preventDefault()
+    if (state.selectedSpanId !== null) callbacks.onToggle(state.selectedSpanId)
+  }
+}
+
+function copyTextToClipboard(text: string, button: HTMLButtonElement): void {
+  const done = (): void => {
+    button.textContent = "Copiado!"
+  }
+  const clipboard = navigator.clipboard
+  if (clipboard !== undefined && typeof clipboard.writeText === "function") {
+    void clipboard
+      .writeText(text)
+      .then(done)
+      .catch(() => {
+        button.textContent = "Não foi possível copiar"
+      })
+    return
+  }
+  button.textContent = "Não foi possível copiar"
+}
+
+function buildCopyableBlock(
+  label: string,
+  text: string,
+): HTMLElement {
+  const block = el("section", "details-block")
+  const heading = el("div", "details-block-heading")
+  heading.appendChild(el("h3", "details-block-title", label))
+  const copyButton = el("button", "copy-button", "Copiar")
+  copyButton.type = "button"
+  heading.appendChild(copyButton)
+  block.appendChild(heading)
+  const pre = el("pre", "details-pre")
+  pre.textContent = text
+  block.appendChild(pre)
+  copyButton.addEventListener("click", () => copyTextToClipboard(text, copyButton))
+  return block
+}
+
+function buildAttributesTable(span: Span, now: number): HTMLElement {
+  const table = el("table", "details-table")
+  const body = el("tbody")
+  table.appendChild(body)
+
+  const addRow = (key: string, value: string): void => {
+    const row = el("tr")
+    const keyCell = el("td", "details-key", key)
+    const valueCell = el("td", "details-value", value)
+    row.appendChild(keyCell)
+    row.appendChild(valueCell)
+    body.appendChild(row)
+  }
+
+  addRow("Tipo", kindLabel(span.kind))
+  addRow("Estado", spanStatusLabel(span.status))
+  addRow("Duração", spanDurationText(span, now))
+  const start = finiteNumber(span.start)
+  if (start !== undefined) addRow("Início", formatDateTime(start))
+  const end = finiteNumber(span.end)
+  if (end !== undefined) addRow("Fim", formatDateTime(end))
+
+  const tokens = spanTokens(span)
+  if (tokens !== undefined) {
+    addRow("Tokens (total)", String(tokens.total))
+    addRow("Tokens (entrada)", String(tokens.input))
+    addRow("Tokens (saída)", String(tokens.output))
+    addRow("Tokens (raciocínio)", String(tokens.reasoning))
+    addRow("Tokens (cache de leitura)", String(tokens.cacheRead))
+    addRow("Tokens (cache de escrita)", String(tokens.cacheWrite))
+  }
+  const cost = spanCost(span)
+  if (cost !== undefined) addRow("Custo", formatCost(cost))
+
+  const attributes = isRecord(span.attributes) ? span.attributes : {}
+  const preferred: Array<[string, string]> = [
+    ["agent", "Agente"],
+    ["model", "Modelo"],
+    ["modelID", "Modelo"],
+    ["providerID", "Fornecedor"],
+    ["mode", "Modo"],
+    ["finish", "Motivo de conclusão"],
+    ["tool", "Ferramenta"],
+    ["toolStatus", "Estado da ferramenta"],
+    ["callID", "ID da chamada"],
+    ["title", "Título"],
+    ["exitCode", "Código de saída"],
+    ["sessionId", "ID da sessão"],
+    ["truncated", "Truncado"],
+    ["missingChild", "Subagente em falta"],
+    ["messageId", "ID da mensagem"],
+    ["stepIndex", "Índice do passo"],
+    ["slug", "Slug"],
+    ["directory", "Diretório"],
+    ["projectID", "ID do projeto"],
+    ["parentID", "ID do pai"],
+    ["version", "Versão"],
+  ]
+  const seen = new Set<string>()
+  for (const [key, label] of preferred) {
+    if (key === "tokens" || key === "cost") continue
+    const value = attributes[key]
+    if (value === undefined) continue
+    const text = formatAttributeValue(value)
+    if (text.length === 0) continue
+    addRow(label, text)
+    seen.add(key)
+  }
+  for (const key of Object.keys(attributes)) {
+    if (seen.has(key) || key === "tokens" || key === "cost") continue
+    const text = formatAttributeValue(attributes[key])
+    if (text.length === 0) continue
+    addRow(key, text)
+  }
+  table.appendChild(body)
+  return table
 }
 
 function renderDetailsPanel(container: HTMLElement, state: AppState): void {
@@ -261,18 +639,60 @@ function renderDetailsPanel(container: HTMLElement, state: AppState): void {
     container.appendChild(el("p", "empty-state", "Selecione uma sessão para ver detalhes."))
     return
   }
-  const session = state.sessions.find((entry) => entry.id === state.selectedId)
-  if (session === undefined) {
-    container.appendChild(el("p", "empty-state", "Selecione uma sessão para ver detalhes."))
+  if (state.traceError !== null) {
+    container.appendChild(el("p", "error-text", state.traceError))
     return
   }
+  if (state.traceLoading || state.trace === null) {
+    container.appendChild(el("p", "empty-state", "A carregar detalhes…"))
+    return
+  }
+  const selected =
+    state.selectedSpanId !== null ? findSpan(state.trace, state.selectedSpanId) : undefined
+  const span = selected ?? state.trace
   const now = Date.now()
-  const titleText =
-    typeof session.title === "string" && session.title.length > 0 ? session.title : session.id
-  container.appendChild(el("h2", "details-title", titleText))
-  container.appendChild(el("p", "details-panel-note", "Os detalhes do span selecionado aparecem aqui (tarefa T06)."))
-  const meta = statsLine(session, now)
-  if (meta.length > 0) container.appendChild(el("p", "session-stats", meta))
+
+  container.appendChild(el("h2", "details-title", span.name))
+  const kind = el("p", "details-kind", kindLabel(span.kind))
+  container.appendChild(kind)
+  container.appendChild(el("p", "details-status", spanStatusLabel(span.status)))
+
+  const error = spanError(span)
+  if (error !== undefined) {
+    container.appendChild(el("p", "details-error", error))
+  }
+
+  container.appendChild(buildAttributesTable(span, now))
+
+  if (typeof span.input === "string" && span.input.length > 0) {
+    container.appendChild(buildCopyableBlock("Entrada", span.input))
+  }
+  if (typeof span.output === "string" && span.output.length > 0) {
+    container.appendChild(buildCopyableBlock("Saída", span.output))
+  }
+
+  const events = Array.isArray(span.events) ? span.events : []
+  if (events.length > 0) {
+    const section = el("section", "details-block")
+    section.appendChild(el("h3", "details-block-title", "Eventos"))
+    const list = el("ul", "details-events")
+    for (const eventItem of events) {
+      const item = el("li", "details-event")
+      const heading = el("span", "details-event-heading", spanEventLabel(eventItem.type))
+      item.appendChild(heading)
+      const text = el("pre", "details-event-text")
+      text.textContent = eventItem.text
+      item.appendChild(text)
+      if (eventItem.time !== undefined) {
+        item.appendChild(
+          el("span", "details-event-time", formatDateTime(eventItem.time)),
+        )
+      }
+      list.appendChild(item)
+    }
+    section.appendChild(list)
+    container.appendChild(section)
+  }
 }
 
 interface UiRefs {
@@ -297,9 +717,27 @@ function renderAll(state: AppState, refs: UiRefs): void {
       void loadSessions(state, fetchJsonDefault, () => renderAll(state, refs))
     },
   )
-  renderTraceArea(refs.traceArea, state)
+  renderTraceArea(refs.traceArea, state, {
+    onSelectSpan: (id) => selectSpan(state, refs, id),
+    onToggleSpan: (id) => toggleSpan(state, refs, id),
+  })
   renderDetailsPanel(refs.detailsPanel, state)
   updateUrl(state)
+}
+
+function selectSpan(state: AppState, refs: UiRefs, id: string): void {
+  state.selectedSpanId = id
+  renderAll(state, refs)
+  const row = refs.traceArea.querySelector<HTMLElement>(`[data-span-id="${CSS.escape(id)}"]`)
+  row?.focus()
+}
+
+function toggleSpan(state: AppState, refs: UiRefs, id: string): void {
+  if (state.collapsedSpanIds.has(id)) state.collapsedSpanIds.delete(id)
+  else state.collapsedSpanIds.add(id)
+  renderAll(state, refs)
+  const row = refs.traceArea.querySelector<HTMLElement>(`[data-span-id="${CSS.escape(id)}"]`)
+  row?.focus()
 }
 
 async function fetchJsonDefault(url: string): Promise<unknown> {
@@ -357,7 +795,18 @@ async function loadTrace(state: AppState, fetchJson: FetchJson): Promise<void> {
   state.traceLoading = true
   state.traceError = null
   try {
-    state.trace = await fetchJson(tracePath(state, state.selectedId))
+    const payload = await fetchJson(tracePath(state, state.selectedId))
+    state.trace = isValidTrace(payload) ? payload : null
+    if (state.trace === null) state.traceError = "O trace recebido não é válido."
+    else {
+      state.collapsedSpanIds = new Set()
+      if (
+        state.selectedSpanId === null ||
+        findSpan(state.trace, state.selectedSpanId) === undefined
+      ) {
+        state.selectedSpanId = state.trace.id
+      }
+    }
   } catch (error) {
     state.trace = null
     state.traceError =
@@ -424,6 +873,8 @@ async function main(): Promise<void> {
     trace: null,
     traceLoading: false,
     traceError: null,
+    collapsedSpanIds: new Set(),
+    selectedSpanId: null,
     filterText: "",
     filterStatus: "all",
     loading: false,
@@ -515,6 +966,8 @@ async function main(): Promise<void> {
     state.initialId = null
     state.trace = null
     state.traceError = null
+    state.collapsedSpanIds = new Set()
+    state.selectedSpanId = null
     void loadSessions(state, fetchJsonDefault, rerender)
   })
 
