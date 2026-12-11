@@ -17,6 +17,7 @@ import type { HttpOpencodeClient } from "../../src/server/http.ts"
 import { OpencodeHttpError } from "../../src/server/opencode.ts"
 import { buildTrace } from "../../src/core/trace.ts"
 import type { OpenCodeMessage, SessionInfo, Span } from "../../src/core/trace.ts"
+import { parseCallLog } from "../../src/core/join.ts"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, "..", "..")
@@ -66,12 +67,14 @@ async function startTestServer(
   client: HttpOpencodeClient,
   publicDir: string,
   loadTraceFn?: (dir: string, id: string, now: number) => Promise<Span>,
+  getCalls?: () => readonly import("../../src/core/join.ts").ProxyCall[],
 ): Promise<StartedServer> {
   const traceServer = createTraceServer({
     defaultDir: "C:\\default-dir",
     publicDir,
     client,
     loadTraceFn,
+    ...(getCalls !== undefined ? { getCalls } : {}),
     now: () => 1796924040000,
   })
   const port = await traceServer.listen(0)
@@ -161,6 +164,20 @@ test("parseServerArgs handles --port/--dir, = forms, and defaults", () => {
   })
   assert.deepEqual(parseServerArgs(["--port", "abc"], "C:\\work"), { port: 4310, dir: "C:\\work" })
   assert.deepEqual(parseServerArgs(["--unknown", "1"], "C:\\work"), { port: 4310, dir: "C:\\work" })
+})
+
+test("parseServerArgs parses --calls (both forms, no default path baked in)", () => {
+  assert.deepEqual(parseServerArgs(["--calls", "C:\\logs\\calls.jsonl"], "C:\\work"), {
+    port: 4310,
+    dir: "C:\\work",
+    calls: "C:\\logs\\calls.jsonl",
+  })
+  assert.deepEqual(parseServerArgs(["--calls=D:\\logs\\calls.jsonl"], "C:\\work"), {
+    port: 4310,
+    dir: "C:\\work",
+    calls: "D:\\logs\\calls.jsonl",
+  })
+  assert.equal(parseServerArgs([], "C:\\work").calls, undefined)
 })
 
 test("toSessionListItem shapes title/agent/model/status/created/updated and cheap totals", () => {
@@ -350,6 +367,46 @@ test("GET /api/sessions/:id/trace builds the trace from the fixtures", async () 
     assert.equal(trace.name, "fixture")
     assert.equal(trace.children.length, 1)
     assert.equal(trace.children[0]?.kind, "turn")
+  } finally {
+    await server.close()
+    rmSync(pub, { recursive: true, force: true })
+  }
+})
+
+test("GET /api/sessions/:id/trace joins proxy calls onto steps (T09)", async () => {
+  const pub = makePublicDir()
+  const sessionFixture = readFixture<SessionInfo>("session.json")
+  const messagesFixture = readFixture<OpenCodeMessage[]>("messages.json")
+  const childFixture = readFixture<OpenCodeMessage[]>("child-ses_demo00000000000000000002.json")
+  const children: Record<string, OpenCodeMessage[]> = {
+    ses_demo00000000000000000002: childFixture,
+  }
+  const loadTraceFn = async (_dir: string, _id: string, now: number): Promise<Span> =>
+    buildTrace(sessionFixture, messagesFixture, children, now)
+  const callsText = readFileSync(join(fixturesDir, "calls.jsonl"), "utf8")
+  const calls = parseCallLog(callsText)
+  const server = await startTestServer(makeFakeClient(), pub, loadTraceFn, () => calls)
+  try {
+    const { status, body } = await fetchJson(
+      `${server.base}/api/sessions/${sessionFixture.id}/trace?dir=C%3A%5Cwork`,
+    )
+    assert.equal(status, 200)
+    const trace = body as Span
+    const findSteps = (node: Span): Span[] => {
+      const out: Span[] = node.kind === "step" ? [node] : []
+      for (const child of node.children) out.push(...findSteps(child))
+      return out
+    }
+    const steps = findSteps(trace)
+    const withReal = steps.filter((step) => step.attributes.realModel !== undefined)
+    assert.ok(withReal.length >= 2, "at least the two root steps carry a real model")
+    const fallbackStep = steps.find((step) => step.attributes.fallback === true)
+    assert.ok(fallbackStep)
+    assert.equal(fallbackStep.attributes.realModel, "demo/deepseek-v4-flash")
+    assert.equal(fallbackStep.attributes.routing, "executor@offpeak")
+    const failedStep = steps.find((step) => step.attributes.upstreamError !== undefined)
+    assert.ok(failedStep)
+    assert.match(String(failedStep.attributes.upstreamError), /demo_upstream_error/)
   } finally {
     await server.close()
     rmSync(pub, { recursive: true, force: true })

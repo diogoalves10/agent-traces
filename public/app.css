@@ -491,6 +491,13 @@ body {
   color: var(--error);
 }
 
+/* Proxy badge (T09): real model differs, or fallback/retry happened. */
+.badge.proxy-badge {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border: 1px solid var(--border);
+}
+
 .trace-axis-spacer {
   display: block;
   margin-bottom: 6px;

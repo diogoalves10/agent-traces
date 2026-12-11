@@ -2,10 +2,11 @@
 // serve the local UI on 127.0.0.1 (task T03).
 //
 // Flags: --port <n> (default 4310), --dir <path> (default: current
-// directory, used when a request has no ?dir=). The OpenCode process is
-// spawned on 127.0.0.1:4311 with a random password, which is never logged
-// or sent to the browser. On SIGINT/SIGTERM/exit the OpenCode process tree
-// is stopped.
+// directory, used when a request has no ?dir=), --calls <path> (proxy
+// call log for the T09 join; no default path is baked in). The OpenCode
+// process is spawned on 127.0.0.1:4311 with a random password, which is
+// never logged or sent to the browser. On SIGINT/SIGTERM/exit the
+// OpenCode process tree is stopped.
 
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -17,7 +18,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const publicDir = resolve(here, "..", "..", "public")
 
 async function main(): Promise<void> {
-  const { port, dir } = parseServerArgs(process.argv.slice(2), process.cwd())
+  const { port, dir, calls } = parseServerArgs(process.argv.slice(2), process.cwd())
 
   const started = await startOpencode({ port: OPENCODE_PORT, cwd: dir })
 
@@ -26,6 +27,7 @@ async function main(): Promise<void> {
     publicDir,
     client: started.client,
     listenPort: port,
+    ...(calls !== undefined ? { callsPath: calls } : {}),
   })
 
   let stopping = false

@@ -37,6 +37,7 @@ import type {
 } from "../src/core/format.ts"
 import { summarize } from "../src/core/trace.ts"
 import type { Span } from "../src/core/trace.ts"
+import { spanProxyBadgeLabel, spanHasProxyBadge } from "../src/core/join.ts"
 import {
   axisTicks,
   findSpan,
@@ -438,6 +439,21 @@ function buildTraceRow(
   statusDot.title = status
   nameCell.appendChild(statusDot)
 
+  // Proxy badge (T09): real model differs, or a fallback/retry happened.
+  if (spanHasProxyBadge(rowSpan)) {
+    const badgeLabel = spanProxyBadgeLabel(rowSpan) ?? "modelo real"
+    const realModel =
+      typeof rowSpan.attributes?.realModel === "string"
+        ? (rowSpan.attributes.realModel as string)
+        : undefined
+    const badge = el("span", "badge proxy-badge", badgeLabel)
+    badge.title =
+      realModel !== undefined
+        ? `Modelo real do proxy: ${realModel}`
+        : "Chamada do proxy com fallback ou nova tentativa"
+    nameCell.appendChild(badge)
+  }
+
   row.appendChild(el("span", "trace-meta", spanRowMeta(rowSpan, now)))
 
   const barTrack = el("span", "trace-bar-track")
@@ -622,6 +638,12 @@ function buildAttributesTable(span: Span, now: number): HTMLElement {
     ["agent", "Agente"],
     ["model", "Modelo"],
     ["modelID", "Modelo"],
+    ["realModel", "Modelo real (proxy)"],
+    ["alias", "Alias pedido (proxy)"],
+    ["routing", "Rota (proxy)"],
+    ["fallback", "Fallback (proxy)"],
+    ["latency", "Latência do proxy"],
+    ["upstreamError", "Erro a montante (proxy)"],
     ["providerID", "Fornecedor"],
     ["mode", "Modo"],
     ["finish", "Motivo de conclusão"],

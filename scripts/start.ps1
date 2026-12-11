@@ -3,6 +3,7 @@
 # Uso:
 #   .\scripts\start.ps1                      # pasta atual, porta 4310
 #   .\scripts\start.ps1 -Port 4320 -Dir D:\proj
+#   .\scripts\start.ps1 -Calls C:\logs\calls.jsonl   # registo do proxy (T09)
 #
 # O servidor fica a correr escondido, desligado desta shell: o processo
 # filho sobrevive ao fecho da janela PowerShell. Para o parar, feche a
@@ -10,7 +11,8 @@
 # Sem saídas nativas redirecionadas com Stop (regra do repo).
 param(
     [int]$Port = 4310,
-    [string]$Dir = ''
+    [string]$Dir = '',
+    [string]$Calls = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -32,6 +34,9 @@ try {
 Write-Host "A arrancar o agent-traces em http://127.0.0.1:$Port (projeto: $projectDir)..."
 $server = Join-Path $repo 'src\server\main.ts'
 $nodeArgs = @("`"$server`"", '--port', "$Port", '--dir', "`"$projectDir`"")
+if (-not [string]::IsNullOrWhiteSpace($Calls)) {
+    $nodeArgs += @('--calls', "`"$Calls`"")
+}
 $proc = Start-Process -FilePath 'node' -ArgumentList $nodeArgs -WorkingDirectory $repo -WindowStyle Hidden -PassThru
 
 # Espera até à primeira resposta (o servidor arranca o seu próprio

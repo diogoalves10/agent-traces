@@ -20,6 +20,9 @@ import { buildTrace, summarize } from "../core/trace.ts"
 import type { OpenCodeMessage, SessionInfo, Span } from "../core/trace.ts"
 import { changedSessions, traceVersion } from "../core/live.ts"
 import type { LiveSessionLike } from "../core/live.ts"
+import { attachCallsToTrace } from "../core/join.ts"
+import type { ProxyCall } from "../core/join.ts"
+import { CallsReader } from "./calls.ts"
 
 export const DEFAULT_PORT = 4310
 export const DEFAULT_OPENCODE_PORT = 4311
@@ -67,6 +70,18 @@ export interface TraceServerOptions {
   client: HttpOpencodeClient
   /** Trace loader. Defaults to `loadTrace(client, …, buildTrace)`. */
   loadTraceFn?: LoadTraceFn
+  /**
+   * Proxy calls log path (`--calls`, task T09). No default path is baked
+   * in: without it (or with an unreadable file) traces are served exactly
+   * as before, just without proxy attributes on steps.
+   */
+  callsPath?: string
+  /**
+   * Proxy calls for the join. When given (tests), this list is used
+   * instead of tailing `callsPath`; re-read on every trace request so a
+   * test can change it between requests.
+   */
+  getCalls?: () => readonly ProxyCall[] | Promise<readonly ProxyCall[]>
   /** When given, the Host check requires this exact port. */
   listenPort?: number
   /** Clock, injectable for tests. Defaults to `Date.now`. */
@@ -392,7 +407,7 @@ function upstreamErrorMessage(error: unknown): string {
 export function createTraceServer(options: TraceServerOptions): TraceServer {
   const { defaultDir, publicDir, client } = options
   const nowFn: () => number = options.now ?? (() => Date.now())
-  const loadTraceFn: LoadTraceFn =
+  const baseLoadTraceFn: LoadTraceFn =
     options.loadTraceFn ??
     ((dir, sessionID, now) =>
       loadTrace(
@@ -408,6 +423,36 @@ export function createTraceServer(options: TraceServerOptions): TraceServer {
             at,
           ),
       ))
+
+  // Proxy-call join (T09). The reader tails `--calls` (+ `.1`) with a
+  // kept offset and a 50 MB cap; any failure leaves the trace untouched.
+  const callsReader =
+    options.callsPath !== undefined && options.callsPath.length > 0
+      ? new CallsReader({ path: options.callsPath })
+      : undefined
+  async function currentCalls(): Promise<ProxyCall[]> {
+    try {
+      if (options.getCalls !== undefined) {
+        const list = await options.getCalls()
+        return Array.isArray(list) ? [...list] : []
+      }
+      if (callsReader !== undefined) return await callsReader.readCalls()
+    } catch {
+      // Missing/unreadable log: the trace works as before.
+    }
+    return []
+  }
+  const loadTraceFn: LoadTraceFn = async (dir, sessionID, now) => {
+    const trace = await baseLoadTraceFn(dir, sessionID, now)
+    const calls = await currentCalls()
+    if (calls.length === 0) return trace
+    try {
+      attachCallsToTrace(trace, calls)
+    } catch {
+      // Joining must never fail the trace itself.
+    }
+    return trace
+  }
 
   let boundPort: number | undefined = options.listenPort
 
@@ -805,16 +850,25 @@ export function createTraceServer(options: TraceServerOptions): TraceServer {
   return traceServer
 }
 
+export interface ServerArgs {
+  port: number
+  dir: string
+  /** Proxy calls log path (`--calls`); no default is baked in. */
+  calls?: string
+}
+
 /**
- * Parse `--port` / `--dir` flags (also accepts `--port=<n>` / `--dir=<p>`).
- * Unknown flags are ignored. Defaults: port 4310, dir = current directory.
+ * Parse `--port` / `--dir` / `--calls` flags (also accepts `--port=<n>` /
+ * `--dir=<p>` / `--calls=<p>`). Unknown flags are ignored. Defaults:
+ * port 4310, dir = current directory, no calls log.
  */
 export function parseServerArgs(
   argv: string[] = process.argv.slice(2),
   cwd: string = process.cwd(),
-): { port: number; dir: string } {
+): ServerArgs {
   let port = DEFAULT_PORT
   let dir = cwd
+  let calls: string | undefined
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === "--port") {
@@ -836,7 +890,18 @@ export function parseServerArgs(
     } else if (arg.startsWith("--dir=")) {
       const value = arg.slice("--dir=".length)
       if (value.length > 0) dir = value
+    } else if (arg === "--calls") {
+      const value = argv[i + 1]
+      if (value !== undefined && value.length > 0) {
+        calls = value
+        i += 1
+      }
+    } else if (arg.startsWith("--calls=")) {
+      const value = arg.slice("--calls=".length)
+      if (value.length > 0) calls = value
     }
   }
-  return { port, dir }
+  const result: ServerArgs = { port, dir }
+  if (calls !== undefined) result.calls = calls
+  return result
 }

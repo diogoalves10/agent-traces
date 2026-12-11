@@ -14,11 +14,14 @@ Pré-requisitos: **Node 24** (ou superior) e o **OpenCode CLI 1.19.6** acessíve
 npm run build
 node src/server/main.ts            # http://127.0.0.1:4310
 node src/server/main.ts --port 4310 --dir C:\caminho\do\projeto
+# Com o registo de chamadas do proxy (T09): junta modelo real/fallback a cada passo
+node src/server/main.ts --calls C:\caminho\do\proxy\calls.jsonl
 ```
 
 - O servidor só escuta em `127.0.0.1:4310` (porta configurável com `--port`).
 - Arranca o seu **próprio** `opencode serve` em `127.0.0.1:4311` com uma password aleatória (nunca aparece no browser nem nos registos). Como todas as instâncias do OpenCode partilham o mesmo armazenamento, vê também as sessões da extensão do VS Code e da CLI, com poucos segundos de atraso.
 - `--dir` define o projeto predefinido; o seletor no topo muda de projeto sem reiniciar. O URL aceita `?dir=<pasta>&session=<id>`, para recarregar e manter a selecção (contrato estável para a extensão do VS Code).
+- `--calls <ficheiro>` (sem caminho por omissão) lê o registo de chamadas do proxy (`calls.jsonl`, uma linha JSON por chamada LLM, incluindo o rodado `calls.jsonl.1`) e junta cada chamada ao passo correspondente: primeiro por id de sessão, depois por janela de tempo e modelo. Cada passo ganha modelo real, rota, fallback, latência e erro a montante; os passos em que o modelo real difere do pedido — ou houve fallback/nova tentativa — mostram um selo no trace. Ficheiro em falta ou ilegível: o trace funciona como antes, sem estes atributos. São lidos no máximo os últimos 50 MB, de forma incremental.
 
 ## O que cada parte do ecrã significa
 

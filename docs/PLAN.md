@@ -83,6 +83,9 @@ Times are epoch milliseconds from OpenCode. A span without an end (still running
 ### T09 Join proxy calls to steps
 - `src/core/join.ts`: attach each `calls.jsonl` entry to a Step span: by session id when present, else by time overlap and model. Step attributes gain `realModel`, `fallback`, `routing`, `latency`, `upstreamError`.
 - UI: a badge on the step row when the real model differs from the requested one, or when a fallback or retry happened.
+- **Verified facts (2026-12-11):** the proxy writes one JSON object per line. Fields (any may be missing): `start`, `end` (ISO 8601 UTC), `session`, `alias` (requested), `routed` (group after routing, e.g. `executor@offpeak`), `model_group` (group that answered), `model` (real deployment, e.g. `opencode_go/deepseek-v4.1-flash`), `provider`, `status` (`success`/`failure`), `latency_ms`, `tokens` `{prompt_tokens, completion_tokens, total_tokens}`, `cost`, `stream`, `call_id`, `offpeak`, `fallback`, `error_class`, `error`, `retries`. For OpenCode requests `session` is the **real OpenCode session id** (`ses_...`), so join by session id first; other clients get `gw-<hash>`. One OpenCode step can make more than one call (e.g. a title call with alias `fast`), so match calls to steps by time window inside the session, nearest start.
+- Input: setting/flag `--calls <path>` (no default path baked in; README explains it). Missing or unreadable file: the trace works as before. Read the file incrementally (keep offset), rotated file `calls.jsonl.1` too, and never load more than the last 50 MB.
+- Test fixture: `test/fixtures/calls.jsonl` with fake ids that match the existing fixture session/steps, plus one failure line, one fallback line and one line from another session.
 - **Accepted when:** join logic is tested with fixture lines; the UI shows the badge on the fixture. Gates pass.
 
 ## Order and dependencies
