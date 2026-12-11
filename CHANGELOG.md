@@ -3,6 +3,12 @@
 All notable changes to this project are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- `traceVersion` now hashes the proxy calls joined to each span (`proxyCalls`, `proxyCallIds`), so a new line in `calls.jsonl` pushes a live `trace` event without an OpenCode change.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

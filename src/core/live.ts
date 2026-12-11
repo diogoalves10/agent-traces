@@ -238,6 +238,21 @@ export function traceChangedSince(previousVersion: string, trace: Span | null | 
   return traceVersion(trace ?? null) !== previousVersion
 }
 
+/**
+ * Stamp of the proxy calls joined to a span (T09 join attributes). A new
+ * line in `calls.jsonl` changes the trace without touching OpenCode, so the
+ * version must see it. Other attributes stay out of the hash.
+ */
+function proxyStamp(span: Span): string {
+  const attributes = isRecord(span.attributes) ? span.attributes : undefined
+  if (attributes === undefined) return ""
+  const ids = Array.isArray(attributes.proxyCallIds)
+    ? attributes.proxyCallIds.filter((value): value is string => typeof value === "string").join(",")
+    : ""
+  const count = finiteNumber(attributes.proxyCalls)
+  return `${count === undefined ? "" : String(count)}:${ids}`
+}
+
 export function traceVersion(trace: Span | null | undefined): string {
   let text = ""
   const stack: Span[] = []
@@ -249,7 +264,7 @@ export function traceVersion(trace: Span | null | undefined): string {
     const end = finiteNumber(span.end)
     const status = typeof span.status === "string" ? span.status : ""
     const id = typeof span.id === "string" ? span.id : ""
-    text += `${id}\u001f${end === undefined ? "" : String(end)}\u001f${status}\u001e`
+    text += `${id}\u001f${end === undefined ? "" : String(end)}\u001f${status}\u001f${proxyStamp(span)}\u001e`
     const children = Array.isArray(span.children) ? span.children : []
     for (let i = children.length - 1; i >= 0; i -= 1) {
       const child = children[i]

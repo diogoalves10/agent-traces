@@ -50,7 +50,7 @@ Times are epoch milliseconds from OpenCode. A span without an end (still running
 - **Accepted when:** unit tests cover routing, Host check, traversal attempts (`/../package.json`, encoded `%2e%2e`) and error shapes, with the OpenCode client faked. Gates pass.
 
 ### T04 Live updates (polling + SSE)
-- `src/core/live.ts` (pure): `changedSessions(prev, next)` from session lists (by `time.updated` and status) and `traceVersion(trace)` (a cheap hash of span ids, ends and statuses).
+- `src/core/live.ts` (pure): `changedSessions(prev, next)` from session lists (by `time.updated` and status) and `traceVersion(trace)` (a cheap hash of span ids, ends and statuses, plus the joined proxy call ids since T09).
 - `GET /api/live?dir=&session=` is a Server-Sent Events stream: the server polls OpenCode every 1.5 s while at least one client is connected (stops when none), sends `sessions` events when the list changes and `trace` events when the watched session's trace version changes. Heartbeat comment every 15 s.
 - **Accepted when:** pure functions have tests; the SSE endpoint is tested with a fake client and fake timers (or an injectable clock). Gates pass.
 

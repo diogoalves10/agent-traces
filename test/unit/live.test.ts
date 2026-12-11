@@ -122,7 +122,7 @@ test("traceVersion is stable for the same tree and changes with end/status/id", 
   assert.notEqual(traceVersion(a), traceVersion(renamed))
 })
 
-test("traceVersion ignores names, attributes, events and inputs", () => {
+test("traceVersion ignores names, non-proxy attributes, events and inputs", () => {
   const a = span({ name: "bash echo ola", children: [span({ id: "tool:2" })] })
   const b = structuredClone(a)
   b.name = "renamed"
@@ -131,6 +131,21 @@ test("traceVersion ignores names, attributes, events and inputs", () => {
   b.input = "algo"
   b.children[0].name = "outro nome"
   assert.equal(traceVersion(a), traceVersion(b))
+})
+
+test("traceVersion changes when proxy calls are joined to a span", () => {
+  const a = span({ children: [span({ id: "step:2", kind: "step" })] })
+  const joined = structuredClone(a)
+  joined.children[0].attributes = { proxyCalls: 1, proxyCallIds: ["call-1"], realModel: "x" }
+  assert.notEqual(traceVersion(a), traceVersion(joined))
+
+  const more = structuredClone(joined)
+  more.children[0].attributes = { proxyCalls: 2, proxyCallIds: ["call-1", "call-2"], realModel: "x" }
+  assert.notEqual(traceVersion(joined), traceVersion(more))
+
+  const sameCalls = structuredClone(joined)
+  sameCalls.children[0].attributes = { proxyCalls: 1, proxyCallIds: ["call-1"], realModel: "y" }
+  assert.equal(traceVersion(joined), traceVersion(sameCalls))
 })
 
 test("traceVersion walks deep trees and hashes null/empty as empty", () => {
